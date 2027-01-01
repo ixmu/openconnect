@@ -96,10 +96,23 @@ sudo openconnectctl client-version
 sudo openconnectctl rollback RELEASE_TAG
 ```
 
-配置文件：`/etc/openconnectctl.conf`  
-客户端链接：`/usr/local/libexec/openconnectctl-client`  
-客户端版本目录：`/opt/openconnectctl/clients/`  
-默认密码文件：`/etc/openconnectctl.password`（权限 `0600`）
+## 安装路径
+
+`openconnectctl install` 使用系统管理员本地安装目录，不覆盖 `/usr/bin` 等由发行版包管理器维护的文件：
+
+| 内容 | 系统路径 | 安装方式 |
+| --- | --- | --- |
+| 控制脚本 | `/usr/local/sbin/openconnectctl` | `install` 安装或更新 |
+| OpenConnect 当前版本入口 | `/usr/local/libexec/openconnectctl-client` | 指向 `/opt/openconnectctl/clients/<release>/` 中的客户端 |
+| `vpnc-script` 稳定包装器 | `/usr/local/libexec/openconnectctl-vpnc-script` | `install` 创建的独立可执行文件；客户端升级时不替换 |
+| 下载的客户端版本 | `/opt/openconnectctl/clients/<release>/` | `install-client` 下载并解包，保留用于回滚 |
+| 配置 | `/etc/openconnectctl.conf` | `init` 创建；权限 `0600` |
+| VPN 密码 | `/etc/openconnectctl.password` | `set-password` 创建；权限 `0600` |
+| systemd 服务 | `/etc/systemd/system/openconnectctl.service` | `install` 写入并重载；`start` 启用 |
+| IPv4 转发设置 | `/etc/sysctl.d/99-openconnectctl.conf` | `install` 写入 |
+| 客户端版本状态 | `/var/lib/openconnectctl/current-version` | 更新/回滚时写入 |
+
+下载的 OpenConnect 包保存在 `/opt`，控制器只通过 `/usr/local/libexec` 下的稳定入口使用它。该布局避免覆盖发行版管理的程序，也确保客户端切换不会覆盖 `vpnc-script` 包装器。
 
 ## GitHub Actions 和 Release
 

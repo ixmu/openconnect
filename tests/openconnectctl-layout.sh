@@ -22,8 +22,37 @@ normalize_client_bundle "$TMP/bundle"
 CLIENT_LINK="$TMP/client-link"
 VPNSCRIPT_LINK="$TMP/vpnc-link"
 ln -s "$TMP/bundle/opt/openconnect/sbin/openconnect" "$CLIENT_LINK"
-ln -s "$TMP/bundle/opt/openconnect/sbin/vpnc-script" "$VPNSCRIPT_LINK"
 [[ "$(find_base_vpnc_script)" == "$TMP/bundle/opt/openconnect/sbin/vpnc-script" ]]
+
+# Installing the controller wrapper must replace, not follow, a vpnc-script
+# symlink that may still point into the downloaded client bundle.
+wrapper_dir="$TMP/wrapper-install"
+mkdir -p "$wrapper_dir"
+LIBEXEC_DIR="$wrapper_dir"
+VPNSCRIPT_LINK="$wrapper_dir/openconnectctl-vpnc-script"
+CLIENT_LINK="$TMP/bundle/bin/openconnect"
+bundle_script="$TMP/bundle/bin/vpnc-script"
+printf '#!/bin/sh\necho original-base-script\n' > "$bundle_script"
+chmod 0755 "$bundle_script"
+ln -s "$bundle_script" "$VPNSCRIPT_LINK"
+install_wrapper
+[[ ! -L "$VPNSCRIPT_LINK" ]]
+grep -qF 'echo original-base-script' "$bundle_script"
+[[ "$(find_base_vpnc_script)" == "$bundle_script" ]]
+is_control_vpnc_wrapper "$VPNSCRIPT_LINK"
+
+# Client upgrades only switch the client link; the stable wrapper stays put.
+CLIENT_ROOT="$TMP/clients"
+CLIENT_LINK="$wrapper_dir/openconnectctl-client"
+mkdir -p "$CLIENT_ROOT/v1/bin" "$CLIENT_ROOT/v2/bin"
+printf "#!/bin/sh\\n" > "$CLIENT_ROOT/v1/bin/openconnect"
+printf "#!/bin/sh\\n" > "$CLIENT_ROOT/v2/bin/openconnect"
+chmod 0755 "$CLIENT_ROOT/v1/bin/openconnect" "$CLIENT_ROOT/v2/bin/openconnect"
+switch_client_links v1
+[[ -f "$VPNSCRIPT_LINK" && ! -L "$VPNSCRIPT_LINK" ]]
+switch_client_links v2
+[[ "$(readlink -f "$CLIENT_LINK")" == "$CLIENT_ROOT/v2/bin/openconnect" ]]
+[[ -f "$VPNSCRIPT_LINK" && ! -L "$VPNSCRIPT_LINK" ]]
 
 existing_parent="$TMP/existing-parent"
 mkdir -p "$existing_parent"

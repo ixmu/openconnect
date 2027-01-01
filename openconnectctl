@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.8"
+VERSION="0.2.10"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -134,23 +134,32 @@ normalize_client_bundle() {
 
 find_base_vpnc_script() {
     local candidate resolved
-    if [[ -n "$VPNSCRIPT" && "$VPNSCRIPT" != "$VPNSCRIPT_LINK" && -x "$VPNSCRIPT" ]]; then printf '%s\n' "$VPNSCRIPT"; return 0; fi
-    # The controller link is itself a symlink to the bundle script. Use it
-    # first because OpenConnect may live in sbin while vpnc-script lives in
-    # bin in a prefix-preserving installation.
-    if [[ -L "$VPNSCRIPT_LINK" ]]; then
-        resolved=$(readlink -f "$VPNSCRIPT_LINK")
-        [[ -x "$resolved" ]] && { printf '%s\n' "$resolved"; return 0; }
+    if [[ -n "$VPNSCRIPT" && -x "$VPNSCRIPT" ]] && ! is_control_vpnc_wrapper "$VPNSCRIPT"; then
+        printf '%s\n' "$VPNSCRIPT"
+        return 0
     fi
+    # The wrapper is a stable regular file. The base script belongs to the
+    # active client bundle and must never be resolved through the wrapper path.
     if [[ -x "$CLIENT_LINK" ]]; then
         resolved=$(readlink -f "$CLIENT_LINK")
         candidate="$(dirname "$resolved")/vpnc-script"
-        [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+        [[ -x "$candidate" ]] && ! is_control_vpnc_wrapper "$candidate" && { printf '%s\n' "$candidate"; return 0; }
     fi
     for candidate in /etc/vpnc/vpnc-script /usr/share/vpnc-scripts/vpnc-script /usr/share/vpnc/vpnc-script /usr/lib/vpnc/vpnc-script; do
-        [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+        [[ -x "$candidate" ]] && ! is_control_vpnc_wrapper "$candidate" && { printf '%s\n' "$candidate"; return 0; }
     done
     return 1
+}
+
+is_control_vpnc_wrapper() {
+    local candidate=$1 resolved wrapper
+    [[ -e "$candidate" ]] || return 1
+    resolved=$(readlink -f "$candidate" 2>/dev/null || true)
+    wrapper=$(readlink -f "$VPNSCRIPT_LINK" 2>/dev/null || true)
+    [[ -n "$resolved" && -n "$wrapper" && "$resolved" == "$wrapper" ]] && return 0
+    # Reject copies made by the older installer, which followed the wrapper
+    # symlink and overwrote the bundle's vpnc-script with the wrapper itself.
+    [[ -f "$resolved" ]] && grep -qF 'OPENCONNECTCTL_BASE_VPNSCRIPT' "$resolved" && grep -qF 'firewall apply --vpn-if' "$resolved"
 }
 
 find_vpnc_script() {
@@ -274,8 +283,10 @@ install_self() {
 }
 
 install_wrapper() {
+    local tmp
     install -d -m 0755 "$LIBEXEC_DIR"
-    cat > "$VPNSCRIPT_LINK" <<'WRAPPER'
+    tmp=$(mktemp "$LIBEXEC_DIR/.openconnectctl-vpnc-script.XXXXXX") || die '无法创建 vpnc-script 临时文件。'
+    cat > "$tmp" <<'WRAPPER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 CONTROL=/usr/local/sbin/openconnectctl
@@ -286,6 +297,14 @@ if [[ -z "$BASE_SCRIPT" || ! -x "$BASE_SCRIPT" ]]; then
     done
 fi
 [[ -n "$BASE_SCRIPT" && -x "$BASE_SCRIPT" ]] || { echo '找不到 vpnc-script' >&2; exit 1; }
+BASE_REAL=$(readlink -f "$BASE_SCRIPT" 2>/dev/null || true)
+SELF_REAL=$(readlink -f "$0" 2>/dev/null || true)
+[[ -n "$BASE_REAL" && "$BASE_REAL" != "$SELF_REAL" ]] || { echo 'vpnc-script 包装器不能作为基础脚本调用' >&2; exit 1; }
+if grep -qF 'OPENCONNECTCTL_BASE_VPNSCRIPT' "$BASE_REAL" && grep -qF 'firewall apply --vpn-if' "$BASE_REAL"; then
+    echo '检测到被旧版包装器覆盖的 vpnc-script；请重新安装客户端' >&2
+    exit 1
+fi
+BASE_SCRIPT=$BASE_REAL
 reason=${reason:-}; export reason
 case "$reason" in
   connect|reconnect) "$BASE_SCRIPT" "$@"; "$CONTROL" firewall apply --vpn-if "${TUNDEV:-tun0}"; "$CONTROL" routes apply --vpn-if "${TUNDEV:-tun0}";;
@@ -293,7 +312,8 @@ case "$reason" in
   *) "$BASE_SCRIPT" "$@";;
 esac
 WRAPPER
-    chmod 0755 "$VPNSCRIPT_LINK"; chown root:root "$VPNSCRIPT_LINK" 2>/dev/null || true
+    chmod 0755 "$tmp"; chown root:root "$tmp" 2>/dev/null || true
+    mv -fT "$tmp" "$VPNSCRIPT_LINK" || { rm -f "$tmp"; die '无法安装 vpnc-script 包装器。'; }
 }
 
 install_service() {
@@ -532,6 +552,7 @@ install_release_version() {
         rm -rf "$version_dir.backup.$$"
     fi
     old_version=$(current_client_version); if systemctl is-active --quiet openconnectctl.service 2>/dev/null; then was_running=yes; fi
+    install_wrapper
     switch_client_links "$version"
     install -d -m 0755 "$STATE_DIR"; printf '%s\n' "$version" > "$(client_version_file)"; chmod 0644 "$(client_version_file)"
     prune_clients "$version"
@@ -546,18 +567,12 @@ install_release_version() {
 }
 
 switch_client_links() {
-    local version=$1 dir="$CLIENT_ROOT/$version" tmp1 tmp2 old_client client script
+    local version=$1 dir tmp1 client
+    dir="$CLIENT_ROOT/$version"
     client=$(client_bundle_file "$dir" openconnect) || die "版本目录中找不到 openconnect：$dir"
-    script=$(client_bundle_file "$dir" vpnc-script) || die "版本目录中找不到 vpnc-script：$dir"
-    install -d "$LIBEXEC_DIR"; tmp1="$CLIENT_LINK.tmp.$$"; tmp2="$VPNSCRIPT_LINK.tmp.$$"
-    old_client=$(readlink "$CLIENT_LINK" 2>/dev/null || true)
-    ln -s "$client" "$tmp1"; ln -s "$script" "$tmp2"
+    install -d -m 0755 "$LIBEXEC_DIR"; tmp1="$CLIENT_LINK.tmp.$$"
+    ln -s "$client" "$tmp1"
     mv -Tf "$tmp1" "$CLIENT_LINK"
-    if ! mv -Tf "$tmp2" "$VPNSCRIPT_LINK"; then
-        if [[ -n "$old_client" ]]; then ln -s "$old_client" "$tmp1" && mv -Tf "$tmp1" "$CLIENT_LINK"; else rm -f "$CLIENT_LINK"; fi
-        rm -f "$tmp2"
-        die '无法原子切换 vpnc-script 链接。'
-    fi
 }
 
 prune_clients() {
