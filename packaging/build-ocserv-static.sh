@@ -208,6 +208,19 @@ case "$src_url" in
 esac
 cd "$src_dir"
 
+# The static libseccomp archive contains a generated helper also named
+# `in_word_set`, which collides with ocserv's gperf HTTP-header table when the
+# linker pulls both objects into a fully static binary. Give ocserv's private
+# table a project-specific symbol name before Meson regenerates it.
+if [ -f src/http-heads.gperf ]; then
+  sed -i '/^%readonly-tables$/a %define function-name oc_http_in_word_set' src/http-heads.gperf
+fi
+for generated_source in src/http-heads.gperf src/http-heads.h src/http-heads.c src/worker-http.c; do
+  if [ -f "$generated_source" ]; then
+    sed -i 's/in_word_set/oc_http_in_word_set/g' "$generated_source"
+  fi
+done
+
 # ocserv's upstream Meson file normally asks for shared dependencies. Mark the
 # required libraries static so Meson does not record an absolute .so path in
 # the final link command.
