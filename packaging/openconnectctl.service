@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/sbin/openconnectctl firewall apply
 ExecStartPre=/usr/local/sbin/openconnectctl check
 ExecStart=/usr/local/sbin/openconnectctl connect
 ExecReload=/bin/kill -HUP $MAINPID

@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.7"
+VERSION="0.2.8"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -305,6 +305,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/sbin/openconnectctl firewall apply
 ExecStartPre=/usr/local/sbin/openconnectctl check
 ExecStart=/usr/local/sbin/openconnectctl connect
 ExecReload=/bin/kill -HUP $MAINPID
