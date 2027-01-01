@@ -163,13 +163,13 @@ GITHUB_TOKEN_FILE="/etc/openconnectctl.github-token"
 
 ## 网关模式和旁路模式
 
-### 网关模式：显式选择
+### 网关模式：默认模式
 
 ```text
 LAN 客户端 -> Linux OpenConnect 主机 -> tun0 -> 企业 VPN
 ```
 
-Linux 主机是 LAN 客户端的默认网关，适合专用软路由、整网访问企业网和需要集中控制 DNS/防火墙的场景。使用 `--mode gateway` 显式启用；脚本默认不采用该模式，避免首次运行时意外接管整网流量。优点是客户端不需要逐台安装 OpenConnect；缺点是 Linux 主机成为单点，必须正确配置 LAN 的默认网关和 DNS。
+Linux 主机是 LAN 客户端的默认网关，适合专用软路由、整网访问企业网和需要集中控制 DNS/防火墙的场景。对于 RouterOS 将选定目标网段的下一跳指向本机（例如 `10.0.0.4`）的部署，Linux 主机负责把这些转发流量送入 VPN 并执行 NAT，因此应使用网关模式。优点是客户端不需要逐台安装 OpenConnect；缺点是 Linux 主机成为单点，必须正确配置 LAN 的默认网关和 DNS。
 
 如果启用：
 
@@ -180,7 +180,7 @@ sudoedit /etc/openconnectctl.conf
 
 VPN 断开时脚本会阻止 `LAN_CIDR -> WAN_IF` 的 IPv4 转发，避免 LAN 设备绕过 VPN 直连互联网。它也意味着 VPN 断开时整组 LAN 可能无法上网。
 
-### 旁路模式：默认模式，只让选定网段走 VPN
+### 旁路模式：只让选定网段走 VPN
 
 ```bash
 sudo openconnectctl init \
@@ -196,7 +196,7 @@ sudo openconnectctl init \
 
 | 场景 | 建议 |
 | --- | --- |
-| 专用 VPN 网关、整网访问企业网 | **gateway（显式选择）** |
+| 专用 VPN 网关、整网访问企业网 | **gateway** |
 | 只有少数网段需要 VPN | **bypass** |
 | 能修改客户端静态路由、不能改默认网关 | **bypass** |
 | 需要断线防泄漏 | **gateway + `KILL_SWITCH=yes`** |
@@ -209,7 +209,7 @@ sudo openconnectctl init \
 配置文件是 root-owned、0600 的 shell 格式；脚本会拒绝组或其他用户可写的配置文件：
 
 ```bash
-MODE="bypass"
+MODE="gateway"
 VPN_SERVER="vpn.example.com"
 VPN_USER="alice"
 VPN_PASSWORD_FILE="/etc/openconnectctl.password"
