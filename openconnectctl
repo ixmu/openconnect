@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.5"
+VERSION="0.2.6"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -332,7 +332,15 @@ configure_sysctl() {
 
 json_release_field() {
     local json=$1 expression=$2
-    if command_exists jq; then jq -r "$expression" <<< "$json"; return; fi
+    if command_exists jq; then
+        jq -r '
+            if type == "object" then (.tag_name // "")
+            elif type == "array" then (map(select(type == "object")) | .[0].tag_name // "")
+            else ""
+            end
+        ' <<< "$json"
+        return
+    fi
     command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release API。'
     JSON_PAYLOAD="$json" python3 - "$expression" <<'PY'
 import json, os, sys
@@ -420,11 +428,24 @@ PYINNER
 
 asset_url_from_json() {
     local json=$1 name=$2
-    if command_exists jq; then jq -r --arg n "$name" '.assets[]? | select(.name == $n) | .browser_download_url' <<< "$json" | head -n1; return; fi
+    if command_exists jq; then
+        jq -r --arg n "$name" '
+            (if type == "object" then .
+             elif type == "array" then (map(select(type == "object")) | .[0] // {})
+             else {}
+             end) as $release |
+            $release.assets[]? | select(.name == $n) | .browser_download_url
+        ' <<< "$json" | head -n1
+        return
+    fi
     command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release 资产。'
     JSON_PAYLOAD="$json" python3 - "$name" <<'PY'
 import json, os, sys
 name=sys.argv[1]; data=json.loads(os.environ['JSON_PAYLOAD'])
+if isinstance(data, list):
+    data = next((item for item in data if isinstance(item, dict)), {})
+if not isinstance(data, dict):
+    data = {}
 for asset in data.get('assets',[]):
     if asset.get('name') == name:
         print(asset.get('browser_download_url','')); break
@@ -441,16 +462,26 @@ asset_name_from_json() {
     # fallback while retaining compatibility with the old exact-name format.
     pattern="^openconnect-[0-9][A-Za-z0-9.+~-]*-linux-${target}\\.tar\\.xz$"
     if command_exists jq; then
-        jq -r --arg preferred "$preferred" --arg legacy "$legacy" --arg pattern "$pattern" \
-            '[.assets[]? | select(.name == $preferred or .name == $legacy) | .name] | first //
-             ([.assets[]? | select(.name | test($pattern)) | .name] | first) // empty' <<< "$json"
+        jq -r --arg preferred "$preferred" --arg legacy "$legacy" --arg pattern "$pattern" '
+            (if type == "object" then .
+             elif type == "array" then (map(select(type == "object")) | .[0] // {})
+             else {}
+             end) as $release |
+            [$release.assets[]? | select(.name == $preferred or .name == $legacy) | .name] | first //
+            ([$release.assets[]? | select(.name | test($pattern)) | .name] | first) // empty
+        ' <<< "$json"
         return
     fi
     command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release 资产。'
     JSON_PAYLOAD="$json" python3 - "$preferred" "$legacy" "$target" <<'PY'
 import json, os, re, sys
 preferred, legacy, target = sys.argv[1:]
-assets = [a.get('name', '') for a in json.loads(os.environ['JSON_PAYLOAD']).get('assets', [])]
+data = json.loads(os.environ['JSON_PAYLOAD'])
+if isinstance(data, list):
+    data = next((item for item in data if isinstance(item, dict)), {})
+if not isinstance(data, dict):
+    data = {}
+assets = [a.get('name', '') for a in data.get('assets', [])]
 for name in (preferred, legacy):
     if name in assets:
         print(name)
