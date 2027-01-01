@@ -242,12 +242,20 @@ cmd_init() {
     chmod 0600 "$CONFIG_FILE"; log "已写入 $CONFIG_FILE；请检查配置并执行 '$PROGRAM install-client'。"
 }
 
+ensure_password_parent() {
+    local path=$1 dir
+    dir=$(dirname -- "$path")
+    # Do not chmod an existing directory. The default parent is /etc, and
+    # install -d -m 0700 would incorrectly change /etc itself to 0700.
+    [[ -d "$dir" ]] || install -d -m 0700 -- "$dir"
+}
+
 cmd_set_password() {
     need_root; load_config
     local path=${VPN_PASSWORD_FILE:-$PASSWORD_FILE_DEFAULT} password confirm
     read -r -s -p 'VPN 密码：' password; printf '\n' >&2; read -r -s -p '再次输入：' confirm; printf '\n' >&2
     [[ "$password" == "$confirm" ]] || die '两次密码不一致。'
-    install -d -m 0700 "$(dirname "$path")"; umask 077; printf '%s\n' "$password" > "$path"
+    ensure_password_parent "$path"; umask 077; printf '%s\n' "$password" > "$path"
     chmod 0600 "$path"; chown root:root "$path" 2>/dev/null || true; set_config_value VPN_PASSWORD_FILE "$path"
     log "密码已保存到 $path（0600）。"
 }
