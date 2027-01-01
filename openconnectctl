@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.1"
+VERSION="0.2.2"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -95,6 +95,42 @@ validate_config() {
     if [[ -n "$VPN_PASSWORD_FILE" && ! -f "$VPN_PASSWORD_FILE" ]]; then
         warn "VPN_PASSWORD_FILE 不存在：$VPN_PASSWORD_FILE。可执行 '$PROGRAM set-password'。"
     fi
+}
+
+client_bundle_file() {
+    local root=$1 name=$2 candidate
+    # Releases built with --prefix=/opt/openconnect may retain that prefix
+    # when installed with DESTDIR. Older bundles therefore contain
+    # opt/openconnect/{bin,sbin}/... instead of a flat bin/ directory.
+    for candidate in \
+        "$root/bin/$name" "$root/sbin/$name" \
+        "$root/opt/openconnect/bin/$name" "$root/opt/openconnect/sbin/$name" \
+        "$root/usr/local/bin/$name" "$root/usr/local/sbin/$name" \
+        "$root/usr/bin/$name" "$root/usr/sbin/$name"; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    # Last-resort discovery keeps the controller compatible with a package
+    # that uses another conventional prefix, while remaining inside root.
+    while IFS= read -r candidate; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(find "$root" -type f -name "$name" -perm -u+x -print 2>/dev/null | sort)
+    return 1
+}
+
+normalize_client_bundle() {
+    local root=$1 client script
+    client=$(client_bundle_file "$root" openconnect) || return 1
+    script=$(client_bundle_file "$root" vpnc-script) || return 1
+    install -d -m 0755 "$root/bin"
+    [[ "$client" == "$root/bin/openconnect" ]] || install -m 0755 "$client" "$root/bin/openconnect"
+    [[ "$script" == "$root/bin/vpnc-script" ]] || install -m 0755 "$script" "$root/bin/vpnc-script"
+    [[ -x "$root/bin/openconnect" && -x "$root/bin/vpnc-script" ]]
 }
 
 find_base_vpnc_script() {
@@ -440,10 +476,10 @@ install_release_version() {
     sums_url=$(asset_url_from_json "$json" "$sums_asset"); [[ -n "$sums_url" ]] || die "Release $version 没有资产：$sums_asset"
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN; archive="$tmp/$asset"; sums="$tmp/$sums_asset"
     log "下载 $asset（Release $version，目标 $target）..."; github_curl "$url" -o "$archive"; github_curl "$sums_url" -o "$sums"; verify_asset "$sums" "$asset" "$archive"
-    extract="$tmp/extract"; install -d "$extract"; tar -xJf "$archive" -C "$extract"
-    [[ -x "$extract/bin/openconnect" && -x "$extract/bin/vpnc-script" ]] || die 'Release 包缺少 bin/openconnect 或 bin/vpnc-script。'
+    extract="$tmp/extract"; install -d "$extract"; tar --no-same-owner --no-same-permissions -xJf "$archive" -C "$extract"
+    normalize_client_bundle "$extract" || die 'Release 包中找不到可执行的 openconnect 和 vpnc-script（支持 bin/、sbin/、opt/openconnect/{bin,sbin}/ 等布局）。'
     version_dir="$CLIENT_ROOT/$version"; install -d "$CLIENT_ROOT"
-    if [[ -x "$version_dir/bin/openconnect" && -x "$version_dir/bin/vpnc-script" ]]; then
+    if client_bundle_file "$version_dir" openconnect >/dev/null 2>&1 && client_bundle_file "$version_dir" vpnc-script >/dev/null 2>&1; then
         rm -rf "$extract"
     else
         rm -rf "$version_dir.new"; mv "$extract" "$version_dir.new"
@@ -469,11 +505,12 @@ install_release_version() {
 }
 
 switch_client_links() {
-    local version=$1 dir="$CLIENT_ROOT/$version" tmp1 tmp2 old_client
-    [[ -x "$dir/bin/openconnect" && -x "$dir/bin/vpnc-script" ]] || die "版本目录不完整：$dir"
+    local version=$1 dir="$CLIENT_ROOT/$version" tmp1 tmp2 old_client client script
+    client=$(client_bundle_file "$dir" openconnect) || die "版本目录中找不到 openconnect：$dir"
+    script=$(client_bundle_file "$dir" vpnc-script) || die "版本目录中找不到 vpnc-script：$dir"
     install -d "$LIBEXEC_DIR"; tmp1="$CLIENT_LINK.tmp.$$"; tmp2="$VPNSCRIPT_LINK.tmp.$$"
     old_client=$(readlink "$CLIENT_LINK" 2>/dev/null || true)
-    ln -s "$dir/bin/openconnect" "$tmp1"; ln -s "$dir/bin/vpnc-script" "$tmp2"
+    ln -s "$client" "$tmp1"; ln -s "$script" "$tmp2"
     mv -Tf "$tmp1" "$CLIENT_LINK"
     if ! mv -Tf "$tmp2" "$VPNSCRIPT_LINK"; then
         if [[ -n "$old_client" ]]; then ln -s "$old_client" "$tmp1" && mv -Tf "$tmp1" "$CLIENT_LINK"; else rm -f "$CLIENT_LINK"; fi
