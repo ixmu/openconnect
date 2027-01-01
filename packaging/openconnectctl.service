@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenConnect VPN client controlled by openconnectctl
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/openconnectctl check
+ExecStart=/usr/local/sbin/openconnectctl connect
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=5s
+# OpenConnect and vpnc-script need to create/configure a TUN device and routes.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,219 @@
+# openconnectctl
+
+`openconnectctl` 是一个 Linux OpenConnect 控制脚本和可发布的 GitHub 仓库模板：
+
+- GitHub Actions 在 Alpine/musl 环境中构建静态 OpenConnect 客户端；
+- GitHub Release 长期保存 `x86_64`、`aarch64` 和 `armv7` 构建成果；
+- 控制脚本从 Release API 拉取对应架构的客户端，校验 `SHA256SUMS` 后原子安装；
+- 支持检测更新、升级、保留历史版本和回滚；
+- 自动安装 systemd 服务、vpnc-script、IPv4 转发、防火墙规则和 NAT；
+- 支持网关模式和旁路模式。
+
+> 这是通用部署脚本，不是某个企业 VPN 的认证配置。MFA、SAML、浏览器认证、证书固定和厂商特定参数需要按 VPN 服务端要求配置。
+
+## 仓库结构
+
+```text
+.
+├── openconnectctl                 # Linux 控制脚本
+├── packaging/build-static.sh      # Alpine/musl 静态构建脚本
+├── packaging/                    # 打包相关文件
+├── .github/workflows/build.yml   # main/PR 构建检查
+├── .github/workflows/release.yml # v* 标签构建并发布 Release
+├── tests/syntax.sh              # CI shell 语法检查
+├── VERSION
+└── LICENSE
+```
+
+## 初始化并推送 GitHub 仓库
+
+当前目录已经是可直接推送的仓库内容。环境若没有可用的 Git 元数据，请在你的正常开发机执行：
+
+```bash
+cd /root/openconnect
+git init
+git add .
+git commit -m "Initial openconnectctl repository"
+git branch -M main
+git remote add origin git@github.com:OWNER/REPO.git
+git push -u origin main
+```
+
+然后把部署命令中的 `OWNER/REPO` 换成真实仓库。不要提交 VPN 密码、GitHub Token 或企业内部地址。
+
+## 通过 GitHub Actions 发布客户端
+
+1. 创建 GitHub 仓库并推送本目录。
+2. 将 `openconnectctl` 中的默认仓库替换为真实仓库，或者部署后在配置文件中设置 `GITHUB_REPO`。
+3. 给仓库打标签，例如：
+
+   ```bash
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+4. `release-static` workflow 会为以下目标构建并发布资产：
+
+   ```text
+   openconnect-linux-x86_64-musl.tar.xz
+   openconnect-linux-aarch64-musl.tar.xz
+   openconnect-linux-armv7-musl.tar.xz
+   SHA256SUMS
+   ```
+
+Release 标签是控制脚本下载的客户端版本号。工作流默认构建 OpenConnect `9.21`；在 `workflow_dispatch` 中可以指定上游版本。正式发布前建议在 Actions 日志中确认构建和静态链接检查通过。若上游发布新版本，应显式修改 workflow 默认值或手动触发构建，避免无审查地把上游变化带入生产环境。
+
+静态构建为了在最小化 musl 主机上运行，关闭了 libproxy、Kerberos、PKCS#11、Smartcard、libpskc、stoken 等可选系统集成。VPN 的 TLS、XML、zlib 和常规 AnyConnect/GlobalProtect/Pulse/Forti 等协议支持由 OpenConnect 构建配置决定。浏览器认证、TPM、智能卡等场景可能仍需要额外动态依赖或外部认证流程。
+
+## 在 Linux 网关安装
+
+将 `OWNER/REPO` 改成实际 GitHub 仓库：
+
+```bash
+sudo install -D -m 0755 openconnectctl /usr/local/sbin/openconnectctl
+sudo openconnectctl install
+sudo openconnectctl init \
+  --repo OWNER/REPO \
+  --mode gateway \
+  --server vpn.example.com \
+  --user alice \
+  --lan-if br0 \
+  --lan-cidr 192.168.50.0/24 \
+  --wan-if eth0
+sudo openconnectctl install-client
+sudo openconnectctl set-password
+sudo openconnectctl check
+sudo openconnectctl start
+```
+
+`install` 只安装系统依赖、控制脚本、systemd 服务和 sysctl 配置；`install-client` 才从 GitHub Release 下载静态客户端。客户端放在 `/opt/openconnectctl/clients/`，当前版本通过 `/usr/local/libexec/openconnectctl-client` 符号链接启用。
+
+也可以直接从 GitHub 下载控制脚本：
+
+```bash
+sudo curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/openconnectctl \
+  -o /usr/local/sbin/openconnectctl
+sudo chmod 0755 /usr/local/sbin/openconnectctl
+```
+
+脚本需要 root 权限。系统仍需提供 `/dev/net/tun`、`iproute2`、CA 证书、systemd 和 nftables 或 iptables；“OpenConnect 静态编译”不等于整个 Linux 网络环境都静态化。
+
+## 更新、检测和回滚
+
+```bash
+sudo openconnectctl check-update
+sudo openconnectctl update
+sudo openconnectctl update --version v0.2.0
+sudo openconnectctl client-version
+sudo openconnectctl rollback v0.1.0
+```
+
+更新流程：
+
+1. 从 GitHub Releases API 获取 `latest` 或指定标签；
+2. 按 `uname -m` 选择 `x86_64-musl`、`aarch64-musl` 或 `armv7-musl`；
+3. 下载压缩包和 `SHA256SUMS`，拒绝校验不匹配的文件；
+4. 解压到临时目录并检查 `bin/openconnect`、`bin/vpnc-script`；
+5. 原子切换符号链接；
+6. 如果服务正在运行则重启，失败时尝试切回原版本；
+7. 最多保留当前版本和最近两个历史版本。
+
+公开仓库匿名读取即可。私有仓库可以把只读 GitHub Token 放在 root-only 文件中，并在 `/etc/openconnectctl.conf` 设置：
+
+```bash
+GITHUB_TOKEN_FILE="/etc/openconnectctl.github-token"
+```
+
+不要把 Token、VPN 密码或企业地址凭据提交到仓库。第一版更新校验使用 HTTPS + SHA256；如果部署环境需要抗 Release 资产替换，建议再给 Release 增加 minisign/cosign 签名校验。
+
+## 网关模式和旁路模式
+
+### 网关模式：默认推荐
+
+```text
+LAN 客户端 -> Linux OpenConnect 主机 -> tun0 -> 企业 VPN
+```
+
+Linux 主机是 LAN 客户端的默认网关，适合专用软路由、整网访问企业网和需要集中控制 DNS/防火墙的场景。优点是客户端不需要逐台安装 OpenConnect；缺点是 Linux 主机成为单点，必须正确配置 LAN 的默认网关和 DNS。
+
+如果启用：
+
+```bash
+sudoedit /etc/openconnectctl.conf
+# KILL_SWITCH="yes"
+```
+
+VPN 断开时脚本会阻止 `LAN_CIDR -> WAN_IF` 的 IPv4 转发，避免 LAN 设备绕过 VPN 直连互联网。它也意味着 VPN 断开时整组 LAN 可能无法上网。
+
+### 旁路模式：只让选定网段走 VPN
+
+```bash
+sudo openconnectctl init \
+  --repo OWNER/REPO \
+  --mode bypass \
+  --server vpn.example.com \
+  --lan-if br0 \
+  --lan-cidr 192.168.50.0/24 \
+  --targets '10.20.0.0/16 172.16.30.0/24'
+```
+
+旁路模式不会自动接管未经过 Linux 主机的流量。必须在主路由或客户端增加静态路由，让上述目标网段的下一跳指向 Linux 旁路主机；否则 NAT 和 VPN 路由不会生效。它适合只访问少数企业网段、不希望改变整网默认路由的场景，但排错和路由维护更复杂。
+
+| 场景 | 建议 |
+| --- | --- |
+| 专用 VPN 网关、整网访问企业网 | **gateway** |
+| 只有少数网段需要 VPN | **bypass** |
+| 能修改客户端静态路由、不能改默认网关 | **bypass** |
+| 需要断线防泄漏 | **gateway + `KILL_SWITCH=yes`** |
+| VPN 服务端会下发大量 split routes | **gateway，先验证服务端路由和 DNS** |
+
+当前防火墙和 NAT 主要针对 IPv4，`LAN_CIDR` 也必须填写 IPv4 CIDR。旁路目标可以填写 IPv6 CIDR，脚本会使用 `ip -6 route` 添加静态路由，但不会为 IPv6 自动配置转发、防火墙或 NAT66；不要把 IPv4 规则当成 IPv6 防泄漏方案。
+
+## 配置和运维
+
+配置文件是 root-owned、0600 的 shell 格式；脚本会拒绝组或其他用户可写的配置文件：
+
+```bash
+MODE="gateway"
+VPN_SERVER="vpn.example.com"
+VPN_USER="alice"
+VPN_PASSWORD_FILE="/etc/openconnectctl.password"
+VPN_PROTOCOL=""                 # anyconnect、gp、pulse、nc 等
+VPN_INTERFACE="tun0"
+LAN_IF="br0"
+LAN_CIDR="192.168.50.0/24"
+WAN_IF="eth0"
+VPN_TARGETS="10.20.0.0/16"      # bypass 使用
+FIREWALL_BACKEND="auto"          # auto、nft、iptables
+KILL_SWITCH="no"
+OPENCONNECT_EXTRA_ARGS=""        # 例如 --servercert pin-sha256:...
+GITHUB_REPO="OWNER/REPO"
+GITHUB_TOKEN_FILE=""
+RELEASE_CHANNEL="latest"
+```
+
+常用命令：
+
+```bash
+sudo openconnectctl check
+sudo openconnectctl start
+sudo openconnectctl stop
+sudo openconnectctl restart
+sudo openconnectctl status
+sudo openconnectctl logs 200
+sudo openconnectctl firewall apply
+sudo openconnectctl firewall disconnect
+sudo openconnectctl routes apply
+sudo openconnectctl routes clear
+```
+
+脚本只创建 `openconnectctl` 专用 nftables 表；iptables 规则使用 `openconnectctl` comment。`vpnc-script` 负责 OpenConnect 下发的地址、DNS 和路由，控制脚本再补充转发、NAT 和旁路目标路由。
+
+## 故障排查和限制
+
+- `GITHUB_REPO` 必须是 `owner/repository`，且 Release 必须包含当前架构资产和 `SHA256SUMS`。
+- 认证成功但业务不可达时，检查企业 VPN 是否下发目标路由、DNS、MTU，以及企业侧是否有返回 LAN 的路由。NAT 只解决返回路径，不会自动解决 VPN ACL 或路由冲突。
+- 检查 `journalctl -u openconnectctl.service`、`ip -brief link show type tun`、`ip route`、`nft list ruleset`。
+- 不要把 WAN 接口误填成 LAN 接口；`LAN_CIDR` 必须覆盖实际客户端。
+- VPN 使用 MFA/SAML/浏览器认证时，先留空 `VPN_PASSWORD_FILE`，前台执行 `sudo openconnectctl connect` 验证外部认证流程。
+- 该仓库没有在真实 VPN、真实 systemd、nftables 或 GitHub Release 环境中完成端到端测试；推送后应先用测试网段验证断线、重连、升级和回滚。

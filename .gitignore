@@ -1,0 +1,10 @@
+*.swp
+*.swo
+.DS_Store
+dist/
+build/
+*.tar.xz
+*.log
+.env
+.tmp-build/
+.tmp-dist/

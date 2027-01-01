@@ -1,0 +1,584 @@
+#!/usr/bin/env bash
+# openconnectctl - OpenConnect static client, firewall/NAT and release updater.
+# shellcheck disable=SC1091,SC2034
+set -Eeuo pipefail
+
+PROGRAM=${0##*/}
+VERSION="0.2.0"
+INSTALL_PATH="/usr/local/sbin/openconnectctl"
+LIBEXEC_DIR="/usr/local/libexec"
+CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
+VPNSCRIPT_LINK="$LIBEXEC_DIR/openconnectctl-vpnc-script"
+SERVICE_PATH="/etc/systemd/system/openconnectctl.service"
+CONFIG_FILE="/etc/openconnectctl.conf"
+SYSCTL_FILE="/etc/sysctl.d/99-openconnectctl.conf"
+PASSWORD_FILE_DEFAULT="/etc/openconnectctl.password"
+STATE_DIR="/var/lib/openconnectctl"
+CLIENT_ROOT="/opt/openconnectctl/clients"
+GITHUB_API="https://api.github.com"
+DEFAULT_GITHUB_REPO="OWNER/REPO"
+
+MODE="gateway"
+VPN_SERVER=""
+VPN_USER=""
+VPN_PASSWORD_FILE=""
+VPN_PROTOCOL=""
+VPN_INTERFACE="tun0"
+LAN_IF=""
+LAN_CIDR=""
+WAN_IF=""
+VPN_TARGETS=""
+FIREWALL_BACKEND="auto"
+KILL_SWITCH="no"
+OPENCONNECT_EXTRA_ARGS=""
+VPNSCRIPT=""
+GITHUB_REPO="${OPENCONNECTCTL_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
+GITHUB_TOKEN_FILE=""
+RELEASE_CHANNEL="latest"
+
+log() { printf '[%s] %s\n' "$PROGRAM" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+warn() { log "WARN: $*"; }
+need_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die '此操作需要 root，请使用 sudo。'; }
+command_exists() { command -v "$1" >/dev/null 2>&1; }
+
+is_ipv4_cidr() {
+    local cidr=$1 address prefix octet
+    [[ "$cidr" == */* ]] || return 1
+    address=${cidr%/*}; prefix=${cidr#*/}
+    [[ "$prefix" =~ ^[0-9]+$ && "$prefix" -le 32 ]] || return 1
+    local -a octets=()
+    IFS=. read -r -a octets <<< "$address"
+    ((${#octets[@]} == 4)) || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^[0-9]+$ && "$octet" -le 255 ]] || return 1
+    done
+}
+
+load_config() {
+    [[ -r "$CONFIG_FILE" ]] || die "配置文件不存在：$CONFIG_FILE。先执行 '$PROGRAM init'。"
+    # The file is sourced as shell syntax, so refuse group/other writable files.
+    # This avoids allowing an unprivileged user to alter root's VPN command line.
+    if command_exists stat; then
+        local mode owner
+        mode=$(stat -c %a "$CONFIG_FILE" 2>/dev/null || true)
+        owner=$(stat -c %u "$CONFIG_FILE" 2>/dev/null || true)
+        [[ "$owner" == 0 ]] || die "配置文件必须属于 root：$CONFIG_FILE"
+        [[ "$mode" =~ ^[0-7]+$ && $((8#$mode & 077)) -eq 0 ]] || die "配置文件必须只允许 root 访问（建议 0600）：$CONFIG_FILE"
+    fi
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    MODE=${MODE:-gateway}; VPN_SERVER=${VPN_SERVER:-}; VPN_USER=${VPN_USER:-}
+    VPN_PASSWORD_FILE=${VPN_PASSWORD_FILE:-}; VPN_PROTOCOL=${VPN_PROTOCOL:-}
+    VPN_INTERFACE=${VPN_INTERFACE:-tun0}; LAN_IF=${LAN_IF:-}; LAN_CIDR=${LAN_CIDR:-}
+    WAN_IF=${WAN_IF:-}; VPN_TARGETS=${VPN_TARGETS:-}; FIREWALL_BACKEND=${FIREWALL_BACKEND:-auto}
+    KILL_SWITCH=${KILL_SWITCH:-no}; OPENCONNECT_EXTRA_ARGS=${OPENCONNECT_EXTRA_ARGS:-}
+    VPNSCRIPT=${VPNSCRIPT:-}; GITHUB_REPO=${GITHUB_REPO:-$DEFAULT_GITHUB_REPO}
+    GITHUB_TOKEN_FILE=${GITHUB_TOKEN_FILE:-}; RELEASE_CHANNEL=${RELEASE_CHANNEL:-latest}
+}
+
+validate_config() {
+    [[ "$MODE" == gateway || "$MODE" == bypass ]] || die 'MODE 必须是 gateway 或 bypass。'
+    [[ -n "$VPN_SERVER" ]] || die 'VPN_SERVER 不能为空。'
+    [[ -n "$LAN_IF" ]] || die 'LAN_IF 不能为空。'
+    [[ -n "$LAN_CIDR" ]] || die 'LAN_CIDR 不能为空，例如 192.168.50.0/24。'
+    is_ipv4_cidr "$LAN_CIDR" || die 'LAN_CIDR 目前必须是有效的 IPv4 CIDR，例如 192.168.50.0/24。'
+    [[ "$FIREWALL_BACKEND" == auto || "$FIREWALL_BACKEND" == nft || "$FIREWALL_BACKEND" == iptables ]] || die 'FIREWALL_BACKEND 必须是 auto、nft 或 iptables。'
+    [[ "$KILL_SWITCH" == yes || "$KILL_SWITCH" == no ]] || die 'KILL_SWITCH 必须是 yes 或 no。'
+    [[ "$KILL_SWITCH" != yes || -n "$WAN_IF" ]] || die 'KILL_SWITCH=yes 时必须设置 WAN_IF。'
+    [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'GITHUB_REPO 格式应为 owner/repository。'
+    [[ "$RELEASE_CHANNEL" == latest || "$RELEASE_CHANNEL" =~ ^[A-Za-z0-9._-]+$ ]] || die 'RELEASE_CHANNEL 必须是 latest 或安全的 Release tag。'
+    if [[ "$MODE" == bypass && -z "$VPN_TARGETS" ]]; then
+        warn '旁路模式未设置 VPN_TARGETS；将只使用 VPN 服务端下发的路由。'
+    fi
+    if [[ -n "$VPN_PASSWORD_FILE" && ! -f "$VPN_PASSWORD_FILE" ]]; then
+        warn "VPN_PASSWORD_FILE 不存在：$VPN_PASSWORD_FILE。可执行 '$PROGRAM set-password'。"
+    fi
+}
+
+find_base_vpnc_script() {
+    local candidate resolved
+    if [[ -n "$VPNSCRIPT" && "$VPNSCRIPT" != "$VPNSCRIPT_LINK" && -x "$VPNSCRIPT" ]]; then printf '%s\n' "$VPNSCRIPT"; return 0; fi
+    if [[ -x "$CLIENT_LINK" ]]; then
+        resolved=$(readlink -f "$CLIENT_LINK")
+        candidate="$(dirname "$resolved")/vpnc-script"
+        [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+    fi
+    for candidate in /etc/vpnc/vpnc-script /usr/share/vpnc-scripts/vpnc-script /usr/share/vpnc/vpnc-script /usr/lib/vpnc/vpnc-script; do
+        [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+    done
+    return 1
+}
+
+find_vpnc_script() {
+    [[ -x "$VPNSCRIPT_LINK" ]] && { printf '%s\n' "$VPNSCRIPT_LINK"; return 0; }
+    find_base_vpnc_script
+}
+
+find_firewall_backend() {
+    case "$FIREWALL_BACKEND" in
+        nft) command_exists nft || die 'FIREWALL_BACKEND=nft 但找不到 nft。'; printf nft;;
+        iptables) command_exists iptables || die 'FIREWALL_BACKEND=iptables 但找不到 iptables。'; printf iptables;;
+        auto) if command_exists nft; then printf nft; elif command_exists iptables; then printf iptables; else die '找不到 nft 或 iptables。'; fi;;
+    esac
+}
+
+interface_exists() { command_exists ip && ip link show dev "$1" >/dev/null 2>&1; }
+
+client_version_file() { printf '%s/current-version\n' "$STATE_DIR"; }
+current_client_version() { [[ -r "$(client_version_file)" ]] && tr -d '[:space:]' < "$(client_version_file)" || true; }
+
+validate_runtime() {
+    [[ -x "$CLIENT_LINK" ]] || die "找不到静态 OpenConnect 客户端：$CLIENT_LINK。先执行 '$PROGRAM install-client'。"
+    command_exists ip || die '找不到 iproute2。'
+    local script base_script
+    [[ -x "$VPNSCRIPT_LINK" ]] || die "找不到控制用 vpnc-script：$VPNSCRIPT_LINK；先执行 '$PROGRAM install'。"
+    script="$VPNSCRIPT_LINK"
+    base_script=$(find_base_vpnc_script) || die "找不到基础 vpnc-script；先执行 '$PROGRAM install-client' 或在配置中设置 VPNSCRIPT。"
+    if ! interface_exists "$LAN_IF"; then warn "LAN_IF=$LAN_IF 当前不存在；网络服务创建接口后才可能成功。"; fi
+    printf '%s\n' "$script"
+}
+
+write_default_config() {
+    local force=${1:-no}
+    [[ -e "$CONFIG_FILE" && "$force" != yes ]] && die "$CONFIG_FILE 已存在；如需重建请使用 '$PROGRAM init --force'。"
+    install -d -m 0755 "$(dirname "$CONFIG_FILE")"; umask 077
+    cat > "$CONFIG_FILE" <<CONFIG
+# openconnectctl 配置文件（shell 格式），权限应为 root:root、0600。
+MODE="gateway"
+VPN_SERVER="vpn.example.com"
+VPN_USER="vpn-user"
+VPN_PASSWORD_FILE="/etc/openconnectctl.password"
+VPN_PROTOCOL=""
+VPN_INTERFACE="tun0"
+LAN_IF="br0"
+LAN_CIDR="192.168.50.0/24"
+WAN_IF="eth0"
+VPN_TARGETS=""
+FIREWALL_BACKEND="auto"
+KILL_SWITCH="no"
+OPENCONNECT_EXTRA_ARGS=""
+VPNSCRIPT=""
+# GitHub Release 资产来源。修改为实际仓库 owner/name。
+GITHUB_REPO="$DEFAULT_GITHUB_REPO"
+GITHUB_TOKEN_FILE=""
+RELEASE_CHANNEL="latest"
+CONFIG
+    chmod 0600 "$CONFIG_FILE"; chown root:root "$CONFIG_FILE" 2>/dev/null || true
+}
+
+set_config_value() {
+    local key=$1 value=$2 escaped
+    # Escape shell quotes and sed replacement metacharacters.
+    escaped=${value//$'\n'/ }
+    escaped=${escaped//\\/\\\\}; escaped=${escaped//"/\\"}
+    escaped=${escaped//&/\\&}; escaped=${escaped//|/\\|}
+    if grep -qE "^[[:space:]]*${key}=" "$CONFIG_FILE"; then
+        sed -i -E "s|^[[:space:]]*${key}=.*|${key}=\"${escaped}\"|" "$CONFIG_FILE"
+    else printf '\n%s="%s"\n' "$key" "$escaped" >> "$CONFIG_FILE"; fi
+}
+cmd_init() {
+    need_root
+    local mode=gateway server='' user='' lan_if='' lan_cidr='' wan_if='' targets='' repo='' force=no
+    while (($#)); do
+        case "$1" in
+            --mode) mode=${2:?--mode 需要值}; shift 2;; --server) server=${2:?--server 需要值}; shift 2;;
+            --user) user=${2:?--user 需要值}; shift 2;; --lan-if) lan_if=${2:?--lan-if 需要值}; shift 2;;
+            --lan-cidr) lan_cidr=${2:?--lan-cidr 需要值}; shift 2;; --wan-if) wan_if=${2:?--wan-if 需要值}; shift 2;;
+            --targets) targets=${2:?--targets 需要值}; shift 2;; --repo) repo=${2:?--repo 需要值}; shift 2;;
+            --force) force=yes; shift;; -h|--help) usage; exit 0;; *) die "init 不支持参数：$1";;
+        esac
+    done
+    [[ "$mode" == gateway || "$mode" == bypass ]] || die '--mode 只能是 gateway 或 bypass。'
+    write_default_config "$force"
+    [[ -z "$server" ]] || set_config_value VPN_SERVER "$server"; [[ -z "$user" ]] || set_config_value VPN_USER "$user"
+    [[ -z "$lan_if" ]] || set_config_value LAN_IF "$lan_if"; [[ -z "$lan_cidr" ]] || set_config_value LAN_CIDR "$lan_cidr"
+    [[ -z "$wan_if" ]] || set_config_value WAN_IF "$wan_if"; [[ -z "$targets" ]] || set_config_value VPN_TARGETS "$targets"
+    [[ -z "$repo" ]] || set_config_value GITHUB_REPO "$repo"; set_config_value MODE "$mode"
+    chmod 0600 "$CONFIG_FILE"; log "已写入 $CONFIG_FILE；请检查配置并执行 '$PROGRAM install-client'。"
+}
+
+cmd_set_password() {
+    need_root; load_config
+    local path=${VPN_PASSWORD_FILE:-$PASSWORD_FILE_DEFAULT} password confirm
+    read -r -s -p 'VPN 密码：' password; printf '\n' >&2; read -r -s -p '再次输入：' confirm; printf '\n' >&2
+    [[ "$password" == "$confirm" ]] || die '两次密码不一致。'
+    install -d -m 0700 "$(dirname "$path")"; umask 077; printf '%s\n' "$password" > "$path"
+    chmod 0600 "$path"; chown root:root "$path" 2>/dev/null || true; set_config_value VPN_PASSWORD_FILE "$path"
+    log "密码已保存到 $path（0600）。"
+}
+
+install_system_dependencies() {
+    if command_exists apt-get; then
+        export DEBIAN_FRONTEND=noninteractive; apt-get update
+        apt-get install -y ca-certificates curl xz-utils iproute2 nftables iptables jq systemd
+    elif command_exists dnf; then dnf -y install ca-certificates curl xz iproute nftables iptables jq systemd
+    elif command_exists yum; then yum -y install ca-certificates curl xz iproute nftables iptables jq systemd
+    elif command_exists zypper; then zypper --non-interactive install ca-certificates curl xz iproute2 nftables iptables jq systemd
+    else die '未找到 apt-get、dnf、yum 或 zypper；请手动安装 curl、xz、iproute2 和 nftables/iptables。'; fi
+}
+
+install_self() {
+    local source; source=$(readlink -f "$0")
+    [[ "$source" == "$INSTALL_PATH" ]] || { install -D -m 0755 "$source" "$INSTALL_PATH"; log "控制脚本已安装到 $INSTALL_PATH。"; }
+}
+
+install_wrapper() {
+    install -d -m 0755 "$LIBEXEC_DIR"
+    cat > "$VPNSCRIPT_LINK" <<'WRAPPER'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+CONTROL=/usr/local/sbin/openconnectctl
+BASE_SCRIPT="${OPENCONNECTCTL_BASE_VPNSCRIPT:-}"
+if [[ -z "$BASE_SCRIPT" || ! -x "$BASE_SCRIPT" ]]; then
+    for candidate in /etc/vpnc/vpnc-script /usr/share/vpnc-scripts/vpnc-script /usr/share/vpnc/vpnc-script /usr/lib/vpnc/vpnc-script; do
+        if [[ -x "$candidate" ]]; then BASE_SCRIPT=$candidate; break; fi
+    done
+fi
+[[ -n "$BASE_SCRIPT" && -x "$BASE_SCRIPT" ]] || { echo '找不到 vpnc-script' >&2; exit 1; }
+reason=${reason:-}; export reason
+case "$reason" in
+  connect|reconnect) "$BASE_SCRIPT" "$@"; "$CONTROL" firewall apply --vpn-if "${TUNDEV:-tun0}"; "$CONTROL" routes apply --vpn-if "${TUNDEV:-tun0}";;
+  disconnect) "$CONTROL" routes clear --vpn-if "${TUNDEV:-tun0}" || true; "$CONTROL" firewall disconnect --vpn-if "${TUNDEV:-tun0}" || true; "$BASE_SCRIPT" "$@";;
+  *) "$BASE_SCRIPT" "$@";;
+esac
+WRAPPER
+    chmod 0755 "$VPNSCRIPT_LINK"; chown root:root "$VPNSCRIPT_LINK" 2>/dev/null || true
+}
+
+install_service() {
+    install -D -m 0644 "$(dirname "$(readlink -f "$0")")/packaging/openconnectctl.service" "$SERVICE_PATH" 2>/dev/null || cat > "$SERVICE_PATH" <<'UNIT'
+[Unit]
+Description=OpenConnect VPN client controlled by openconnectctl
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/openconnectctl check
+ExecStart=/usr/local/sbin/openconnectctl connect
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=5s
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    chmod 0644 "$SERVICE_PATH"; systemctl daemon-reload 2>/dev/null || true
+}
+
+configure_sysctl() {
+    install -d -m 0755 "$(dirname "$SYSCTL_FILE")"
+    printf '%s\n' '# Managed by openconnectctl' 'net.ipv4.ip_forward=1' > "$SYSCTL_FILE"; chmod 0644 "$SYSCTL_FILE"
+    command_exists sysctl && sysctl -w net.ipv4.ip_forward=1 >/dev/null || true
+}
+
+json_release_field() {
+    local json=$1 expression=$2
+    if command_exists jq; then jq -r "$expression" <<< "$json"; return; fi
+    command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release API。'
+    JSON_PAYLOAD="$json" python3 - "$expression" <<'PY'
+import json, os, sys
+expr=sys.argv[1]; data=json.loads(os.environ['JSON_PAYLOAD'])
+if expr == '.tag_name': print(data.get('tag_name',''))
+else: print('')
+PY
+}
+
+github_curl() {
+    local url=$1; shift; local -a args=(--fail-with-body --silent --show-error --location --connect-timeout 15 --max-time 120 -H 'Accept: application/vnd.github+json' -H 'User-Agent: openconnectctl')
+    if [[ -n "$GITHUB_TOKEN_FILE" ]]; then
+        [[ -r "$GITHUB_TOKEN_FILE" ]] || die "无法读取 GitHub Token 文件：$GITHUB_TOKEN_FILE"
+        local token; token=$(<"$GITHUB_TOKEN_FILE"); [[ -n "$token" ]] || die 'GitHub Token 文件为空。'; args+=(-H "Authorization: Bearer $token")
+    fi
+    curl "${args[@]}" "$@" "$url"
+}
+
+release_json() {
+    local repo=$1 version=${2:-latest} endpoint
+    [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'GITHUB_REPO 格式应为 owner/repository。'
+    if [[ "$version" == latest ]]; then endpoint="$GITHUB_API/repos/$repo/releases/latest"; else endpoint="$GITHUB_API/repos/$repo/releases/tags/$version"; fi
+    github_curl "$endpoint"
+}
+
+asset_url_from_json() {
+    local json=$1 name=$2
+    if command_exists jq; then jq -r --arg n "$name" '.assets[] | select(.name == $n) | .browser_download_url' <<< "$json" | head -n1; return; fi
+    command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release 资产。'
+    JSON_PAYLOAD="$json" python3 - "$name" <<'PY'
+import json, os, sys
+name=sys.argv[1]; data=json.loads(os.environ['JSON_PAYLOAD'])
+for asset in data.get('assets',[]):
+    if asset.get('name') == name:
+        print(asset.get('browser_download_url','')); break
+PY
+}
+
+platform_target() {
+    case "$(uname -m)" in x86_64|amd64) printf 'x86_64-musl';; aarch64|arm64) printf 'aarch64-musl';; armv7l|armv7|armhf) printf 'armv7-musl';; *) die "不支持的 CPU 架构：$(uname -m)";; esac
+}
+
+safe_tag() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "Release tag 含有不安全字符：$1"; }
+
+verify_asset() {
+    local sums=$1 asset=$2 file=$3 expected actual
+    expected=$(awk -v n="$asset" '$2==n || $2==("*" n) {print $1; exit}' "$sums")
+    [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || die "SHA256SUMS 中没有资产 $asset。"
+    actual=$(sha256sum "$file" | awk '{print $1}')
+    [[ "$actual" == "$expected" ]] || die "校验失败：$asset（期望 $expected，实际 $actual）。"
+}
+
+install_release_version() {
+    local version=$1 json=$2 target=$3 asset="openconnect-linux-${target}.tar.xz" sums_asset=SHA256SUMS
+    local url sums_url tmp archive sums extract version_dir old_version was_running=no
+    safe_tag "$version"; url=$(asset_url_from_json "$json" "$asset"); [[ -n "$url" ]] || die "Release $version 没有资产：$asset"
+    sums_url=$(asset_url_from_json "$json" "$sums_asset"); [[ -n "$sums_url" ]] || die "Release $version 没有资产：$sums_asset"
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN; archive="$tmp/$asset"; sums="$tmp/$sums_asset"
+    log "下载 $asset（Release $version，目标 $target）..."; github_curl "$url" -o "$archive"; github_curl "$sums_url" -o "$sums"; verify_asset "$sums" "$asset" "$archive"
+    extract="$tmp/extract"; install -d "$extract"; tar -xJf "$archive" -C "$extract"
+    [[ -x "$extract/bin/openconnect" && -x "$extract/bin/vpnc-script" ]] || die 'Release 包缺少 bin/openconnect 或 bin/vpnc-script。'
+    version_dir="$CLIENT_ROOT/$version"; install -d "$CLIENT_ROOT"
+    if [[ -x "$version_dir/bin/openconnect" && -x "$version_dir/bin/vpnc-script" ]]; then
+        rm -rf "$extract"
+    else
+        rm -rf "$version_dir.new"; mv "$extract" "$version_dir.new"
+        if [[ -e "$version_dir" ]]; then mv "$version_dir" "$version_dir.backup.$$"; fi
+        if ! mv -T "$version_dir.new" "$version_dir"; then
+            [[ -e "$version_dir.backup.$$" ]] && mv "$version_dir.backup.$$" "$version_dir"
+            die "无法安装版本目录：$version_dir"
+        fi
+        rm -rf "$version_dir.backup.$$"
+    fi
+    old_version=$(current_client_version); if systemctl is-active --quiet openconnectctl.service 2>/dev/null; then was_running=yes; fi
+    switch_client_links "$version"
+    install -d -m 0755 "$STATE_DIR"; printf '%s\n' "$version" > "$(client_version_file)"; chmod 0644 "$(client_version_file)"
+    prune_clients "$version"
+    if [[ "$was_running" == yes ]]; then
+        if ! systemctl restart openconnectctl.service; then
+            warn '更新后的服务重启失败，正在回滚旧客户端。'; [[ -n "$old_version" && -d "$CLIENT_ROOT/$old_version" ]] && switch_client_links "$old_version" && printf '%s\n' "$old_version" > "$(client_version_file)" && systemctl restart openconnectctl.service || true; die '更新失败，已尝试恢复旧版本。'
+        fi
+    fi
+    log "客户端已安装/切换到 $version。"
+    rm -rf "$tmp"
+    trap - RETURN
+}
+
+switch_client_links() {
+    local version=$1 dir="$CLIENT_ROOT/$version" tmp1 tmp2 old_client
+    [[ -x "$dir/bin/openconnect" && -x "$dir/bin/vpnc-script" ]] || die "版本目录不完整：$dir"
+    install -d "$LIBEXEC_DIR"; tmp1="$CLIENT_LINK.tmp.$$"; tmp2="$VPNSCRIPT_LINK.tmp.$$"
+    old_client=$(readlink "$CLIENT_LINK" 2>/dev/null || true)
+    ln -s "$dir/bin/openconnect" "$tmp1"; ln -s "$dir/bin/vpnc-script" "$tmp2"
+    mv -Tf "$tmp1" "$CLIENT_LINK"
+    if ! mv -Tf "$tmp2" "$VPNSCRIPT_LINK"; then
+        if [[ -n "$old_client" ]]; then ln -s "$old_client" "$tmp1" && mv -Tf "$tmp1" "$CLIENT_LINK"; else rm -f "$CLIENT_LINK"; fi
+        rm -f "$tmp2"
+        die '无法原子切换 vpnc-script 链接。'
+    fi
+}
+
+prune_clients() {
+    local keep=$1 count=0 d
+    while IFS= read -r d; do
+        [[ "$d" == "$CLIENT_ROOT/$keep" ]] && continue
+        ((count+=1)); [[ "$count" -le 2 ]] || rm -rf "$d"
+    done < <(find "$CLIENT_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed 's/^[^ ]* //')
+}
+
+cmd_install_client() {
+    need_root; load_config; validate_config; command_exists curl || die '找不到 curl。'; command_exists tar || die '找不到 tar。'
+    local requested=${1:-$RELEASE_CHANNEL} json version target
+    json=$(release_json "$GITHUB_REPO" "$requested"); version=$(json_release_field "$json" '.tag_name'); [[ -n "$version" ]] || die 'GitHub Release 没有 tag_name。'; safe_tag "$version"; target=$(platform_target)
+    install_release_version "$version" "$json" "$target"
+}
+
+cmd_check_update() {
+    need_root; load_config; validate_config
+    local json version target current; json=$(release_json "$GITHUB_REPO" latest); version=$(json_release_field "$json" '.tag_name'); target=$(platform_target); current=$(current_client_version)
+    printf '当前版本：%s\n最新版本：%s\n架构：%s\n仓库：%s\n' "${current:-未安装}" "$version" "$target" "$GITHUB_REPO"
+    if [[ -z "$current" ]]; then printf '状态：未安装\n'; return 0; elif [[ "$current" == "$version" ]]; then printf '状态：已是最新\n'; else printf '状态：有可用更新\n'; fi
+}
+
+cmd_update() {
+    need_root; load_config; validate_config
+    local requested=$RELEASE_CHANNEL json version target; while (($#)); do case "$1" in --version) requested=${2:?--version 需要值}; shift 2;; *) die "update 不支持参数：$1";; esac; done
+    target=$(platform_target); json=$(release_json "$GITHUB_REPO" "$requested"); version=$(json_release_field "$json" '.tag_name'); [[ -n "$version" ]] || die 'GitHub Release 没有 tag_name。'; install_release_version "$version" "$json" "$target"
+}
+
+cmd_client_version() {
+    local current; current=$(current_client_version); printf '控制脚本版本：%s\n' "$VERSION"; printf '客户端版本：%s\n' "${current:-未安装}"
+    [[ -x "$CLIENT_LINK" ]] && "$CLIENT_LINK" --version 2>&1 | sed -n '1p' || true
+}
+
+cmd_rollback() {
+    need_root; load_config; validate_config
+    local version=${1:-} old; [[ -n "$version" ]] || die '用法：rollback VERSION'; safe_tag "$version"; [[ -d "$CLIENT_ROOT/$version" ]] || die "未找到已安装版本：$version"
+    old=$(current_client_version); switch_client_links "$version"; printf '%s\n' "$version" > "$(client_version_file)"
+    if systemctl is-active --quiet openconnectctl.service 2>/dev/null && ! systemctl restart openconnectctl.service; then
+        [[ -n "$old" ]] && switch_client_links "$old" && printf '%s\n' "$old" > "$(client_version_file)"; die '回滚后的服务重启失败，已恢复原版本。'
+    fi
+    log "已切换到客户端版本 $version。"
+}
+
+cmd_install() {
+    need_root; install_system_dependencies; install_self; install_wrapper; install_service; configure_sysctl
+    [[ -e "$CONFIG_FILE" ]] || write_default_config no
+    log "系统依赖和控制脚本安装完成。请编辑 $CONFIG_FILE，设置 GITHUB_REPO，然后执行 '$PROGRAM install-client'。"
+}
+
+nft_delete_tables() { nft delete table inet openconnectctl 2>/dev/null || true; nft delete table ip openconnectctl_nat 2>/dev/null || true; }
+nft_apply() {
+    local vpn_if=${1:-$VPN_INTERFACE} tmp; [[ -n "$LAN_IF" && -n "$LAN_CIDR" ]] || die 'LAN_IF/LAN_CIDR 未配置。'; tmp=$(mktemp)
+    cat > "$tmp" <<NFT
+ table inet openconnectctl {
+  chain forward { type filter hook forward priority filter; policy accept;
+$( [[ "$KILL_SWITCH" == yes ]] && printf '   iifname "%s" oifname "%s" ip saddr %s drop\n' "$LAN_IF" "$WAN_IF" "$LAN_CIDR" )
+   ct state established,related accept
+   iifname "$LAN_IF" oifname "$vpn_if" ip saddr $LAN_CIDR accept
+   iifname "$vpn_if" oifname "$LAN_IF" ip daddr $LAN_CIDR accept
+  }
+ }
+ table ip openconnectctl_nat { chain postrouting { type nat hook postrouting priority srcnat; policy accept; oifname "$vpn_if" ip saddr $LAN_CIDR masquerade } }
+NFT
+    if ! nft -c -f "$tmp"; then
+        rm -f "$tmp"
+        die 'nftables 规则校验失败，保留现有规则。'
+    fi
+    nft_delete_tables
+    if ! nft -f "$tmp"; then
+        rm -f "$tmp"
+        die 'nftables 规则应用失败。'
+    fi
+    rm -f "$tmp"
+}
+
+iptables_rule_present() { if [[ ${1:-} == -t ]]; then local t=$2; shift 2; iptables -t "$t" -C "$@" >/dev/null 2>&1; else iptables -C "$@" >/dev/null 2>&1; fi; }
+iptables_add() { if ! iptables_rule_present "$@"; then if [[ ${1:-} == -t ]]; then local t=$2; shift 2; iptables -t "$t" -I "$@"; else iptables -I "$@"; fi; fi; }
+iptables_del() { if iptables_rule_present "$@"; then if [[ ${1:-} == -t ]]; then local t=$2; shift 2; iptables -t "$t" -D "$@"; else iptables -D "$@"; fi; fi; }
+iptables_apply() {
+    local vpn_if=${1:-$VPN_INTERFACE}; [[ -n "$LAN_IF" && -n "$LAN_CIDR" ]] || die 'LAN_IF/LAN_CIDR 未配置。'
+    iptables_add FORWARD -i "$LAN_IF" -o "$vpn_if" -s "$LAN_CIDR" -m conntrack --ctstate NEW,ESTABLISHED,RELATED -m comment --comment openconnectctl -j ACCEPT
+    iptables_add FORWARD -i "$vpn_if" -o "$LAN_IF" -d "$LAN_CIDR" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment openconnectctl -j ACCEPT
+    iptables_add -t nat POSTROUTING -o "$vpn_if" -s "$LAN_CIDR" -m comment --comment openconnectctl -j MASQUERADE
+    [[ "$KILL_SWITCH" == yes ]] && iptables_add FORWARD -i "$LAN_IF" -o "$WAN_IF" -s "$LAN_CIDR" -m comment --comment openconnectctl-killswitch -j DROP
+}
+iptables_clear() {
+    local vpn_if=${1:-$VPN_INTERFACE}; iptables_del FORWARD -i "$LAN_IF" -o "$vpn_if" -s "$LAN_CIDR" -m conntrack --ctstate NEW,ESTABLISHED,RELATED -m comment --comment openconnectctl -j ACCEPT
+    iptables_del FORWARD -i "$vpn_if" -o "$LAN_IF" -d "$LAN_CIDR" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment openconnectctl -j ACCEPT
+    iptables_del -t nat POSTROUTING -o "$vpn_if" -s "$LAN_CIDR" -m comment --comment openconnectctl -j MASQUERADE
+    [[ -n "$WAN_IF" ]] && iptables_del FORWARD -i "$LAN_IF" -o "$WAN_IF" -s "$LAN_CIDR" -m comment --comment openconnectctl-killswitch -j DROP
+}
+iptables_block() { [[ "$KILL_SWITCH" == yes ]] && iptables_add FORWARD -i "$LAN_IF" -o "$WAN_IF" -s "$LAN_CIDR" -m comment --comment openconnectctl-killswitch -j DROP; }
+
+cmd_firewall() {
+    need_root; load_config; local action=${1:-} vpn_if=$VPN_INTERFACE backend; shift || true
+    while (($#)); do case "$1" in --vpn-if) vpn_if=${2:?--vpn-if 需要值}; shift 2;; *) die "firewall 不支持参数：$1";; esac; done
+    validate_config; backend=$(find_firewall_backend)
+    case "$action" in
+      apply)
+        case "$backend" in nft) nft_apply "$vpn_if";; iptables) iptables_apply "$vpn_if";; esac
+        log "已应用 $backend 防火墙/NAT（VPN=$vpn_if）。";;
+      clear)
+        case "$backend" in nft) nft_delete_tables;; iptables) iptables_clear "$vpn_if";; esac
+        log '已清除 openconnectctl 防火墙/NAT 规则。';;
+      disconnect)
+        if [[ "$KILL_SWITCH" == yes ]]; then
+            if [[ "$backend" == nft ]]; then nft_apply "$vpn_if"; nft delete table ip openconnectctl_nat 2>/dev/null || true; else iptables_clear "$vpn_if"; iptables_block; fi
+        elif [[ "$backend" == nft ]]; then nft_delete_tables; else iptables_clear "$vpn_if"; fi
+        log '已处理 VPN 断开时的防火墙状态。';;
+      *) die '用法：firewall apply|clear|disconnect [--vpn-if tun0]';;
+    esac
+}
+
+route_targets() {
+    local target vpn_if=$1 action=$2 route_cmd
+    [[ "$MODE" == bypass ]] || return 0
+    for target in $VPN_TARGETS; do
+        [[ "$target" =~ ^[0-9A-Fa-f:.]+/[0-9]+$ ]] || die "VPN_TARGETS 目前只支持 IPv4/IPv6 CIDR：$target"
+        if [[ "$target" == *:* ]]; then route_cmd=(ip -6 route); else route_cmd=(ip route); fi
+        if [[ "$action" == apply ]]; then "${route_cmd[@]}" replace "$target" dev "$vpn_if"; else "${route_cmd[@]}" del "$target" dev "$vpn_if" 2>/dev/null || true; fi
+    done
+}
+cmd_routes() {
+    need_root; load_config; local action=${1:-} vpn_if=$VPN_INTERFACE; shift || true
+    while (($#)); do case "$1" in --vpn-if) vpn_if=${2:?--vpn-if 需要值}; shift 2;; *) die "routes 不支持参数：$1";; esac; done
+    validate_config; [[ "$action" == apply || "$action" == clear ]] || die '用法：routes apply|clear [--vpn-if tun0]'; route_targets "$vpn_if" "$action"; log '路由操作完成。'
+}
+
+connect_args() {
+    local script=$1; OPENCONNECT_ARGS=(--interface "$VPN_INTERFACE" --script "$script"); [[ -z "$VPN_USER" ]] || OPENCONNECT_ARGS+=(--user "$VPN_USER"); [[ -z "$VPN_PROTOCOL" ]] || OPENCONNECT_ARGS+=(--protocol "$VPN_PROTOCOL")
+    if [[ -n "$OPENCONNECT_EXTRA_ARGS" ]]; then local -a extra=(); read -r -a extra <<< "$OPENCONNECT_EXTRA_ARGS"; OPENCONNECT_ARGS+=("${extra[@]}"); fi
+    OPENCONNECT_ARGS+=("$VPN_SERVER")
+}
+cmd_connect() {
+    need_root; load_config; validate_config; local script base_script; script=$(validate_runtime); base_script=$(find_base_vpnc_script); connect_args "$VPNSCRIPT_LINK"; export OPENCONNECTCTL_BASE_VPNSCRIPT="$base_script"
+    log "正在连接 $VPN_SERVER（模式=$MODE，VPN接口=$VPN_INTERFACE）。按 Ctrl-C 或执行 '$PROGRAM stop' 断开。"
+    if [[ -n "$VPN_PASSWORD_FILE" ]]; then [[ -r "$VPN_PASSWORD_FILE" ]] || die "无法读取密码文件：$VPN_PASSWORD_FILE。"; exec "$CLIENT_LINK" "${OPENCONNECT_ARGS[@]}" --passwd-on-stdin < "$VPN_PASSWORD_FILE"; else exec "$CLIENT_LINK" "${OPENCONNECT_ARGS[@]}"; fi
+}
+
+cmd_start() {
+    need_root; command_exists systemctl || die '找不到 systemctl；该控制脚本需要 systemd。'
+    load_config; validate_config; configure_sysctl; systemctl enable --now openconnectctl.service
+}
+cmd_stop() {
+    need_root; systemctl stop openconnectctl.service || true; load_config 2>/dev/null || true; local backend=''
+    backend=$(find_firewall_backend 2>/dev/null || true)
+    if [[ "$backend" == nft ]]; then [[ "${KILL_SWITCH:-no}" == yes ]] && nft_apply "${VPN_INTERFACE:-tun0}" || nft_delete_tables; elif [[ "$backend" == iptables && -n "${LAN_IF:-}" ]]; then iptables_clear "${VPN_INTERFACE:-tun0}"; [[ "${KILL_SWITCH:-no}" == yes ]] && iptables_block; fi
+    command_exists ip && route_targets "${VPN_INTERFACE:-tun0}" clear || true; log 'openconnectctl.service 已停止。'
+}
+cmd_restart() { cmd_stop; cmd_start; }
+cmd_status() { systemctl --no-pager --full status openconnectctl.service || true; command_exists ip && { printf '\n--- tun ---\n'; ip -brief link show type tun 2>/dev/null || true; printf '\n--- routes ---\n'; ip route show 2>/dev/null | sed -n '1,80p'; }; }
+cmd_logs() { journalctl -u openconnectctl.service --no-pager -n "${1:-100}"; }
+cmd_check() { need_root; load_config; validate_config; local script backend; script=$(validate_runtime); backend=$(find_firewall_backend); printf '配置：%s\n模式：%s\nVPN：%s\n客户端：%s\nvpnc-script：%s\n防火墙：%s\n' "$CONFIG_FILE" "$MODE" "$VPN_SERVER" "$CLIENT_LINK" "$script" "$backend"; [[ "$MODE" == bypass ]] && printf '旁路目标：%s\n' "${VPN_TARGETS:-（无）}"; log '检查通过。'; }
+
+cmd_uninstall() {
+    need_root; systemctl disable --now openconnectctl.service 2>/dev/null || true; load_config 2>/dev/null || true
+    command_exists nft && nft_delete_tables || true; command_exists iptables && [[ -n "${LAN_IF:-}" && -n "${LAN_CIDR:-}" ]] && iptables_clear "${VPN_INTERFACE:-tun0}" || true
+    rm -f "$SERVICE_PATH" "$VPNSCRIPT_LINK" "$CLIENT_LINK" "$INSTALL_PATH" "$SYSCTL_FILE" "$CONFIG_FILE" "$PASSWORD_FILE_DEFAULT"; rm -rf "$CLIENT_ROOT" "$STATE_DIR"; systemctl daemon-reload 2>/dev/null || true
+    log 'openconnectctl 配置、服务和本地客户端已删除。'
+}
+
+usage() {
+cat <<USAGE
+用法：$PROGRAM <命令> [参数]
+
+安装/更新：
+  install                         安装系统依赖、控制脚本、systemd 服务
+  install-client [latest]         从 GitHub Release 下载并校验静态客户端
+  check-update                    检查当前/最新客户端版本
+  update [--version TAG]          安装 latest 或指定 Release
+  client-version                  显示控制脚本和客户端版本
+  rollback TAG                    切换到保留的历史客户端版本
+
+配置/运行：
+  init [--mode gateway|bypass] [--repo OWNER/REPO] [其它选项]
+  set-password                    交互式保存 VPN 密码（0600）
+  check | start | stop | restart | status | logs [行数] | connect
+  firewall apply|clear|disconnect [--vpn-if IF]
+  routes apply|clear [--vpn-if IF]
+  uninstall
+
+快速开始：
+  sudo $PROGRAM install
+  sudo $PROGRAM init --repo OWNER/REPO --server vpn.example.com --user alice \\
+      --lan-if br0 --lan-cidr 192.168.50.0/24 --wan-if eth0
+  sudo $PROGRAM install-client
+  sudo $PROGRAM set-password && sudo $PROGRAM check && sudo $PROGRAM start
+USAGE
+}
+
+main() {
+    local command=${1:-help}; shift || true
+    case "$command" in
+      install) cmd_install "$@";; install-client) cmd_install_client "$@";; check-update) cmd_check_update "$@";; update) cmd_update "$@";; client-version) cmd_client_version "$@";; rollback) cmd_rollback "$@";;
+      init) cmd_init "$@";; set-password|password) cmd_set_password "$@";; check) cmd_check "$@";; connect) cmd_connect "$@";; start|up) cmd_start "$@";; stop|down) cmd_stop "$@";; restart) cmd_restart "$@";; status) cmd_status "$@";; logs) cmd_logs "$@";; firewall) cmd_firewall "$@";; routes) cmd_routes "$@";; uninstall) cmd_uninstall "$@";; --version|-V) printf '%s %s\n' "$PROGRAM" "$VERSION";; help|-h|--help) usage;; *) die "未知命令：$command；使用 '$PROGRAM help' 查看帮助。";;
+    esac
+}
+main "$@"
