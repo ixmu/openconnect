@@ -217,7 +217,7 @@ sed -i \
   -e "s/cc.find_library('ev', required: true)/cc.find_library('ev', required: true, static: true)/" \
   -e "s/dependency('liboath', required:/dependency('liboath', static: true, required:/" \
   -e "s/cc.find_library('seccomp',/cc.find_library('seccomp', static: true,/" \
-  -e "s/cc.find_library('systemd',/cc.find_library('systemd', static: true,/" \
+  -e "s|cc.find_library('systemd',|cc.find_library('systemd', static: true, dirs: ['${SYSTEMD_PREFIX}/lib'],|" \
   -e "s/dependency('liblz4', required:/dependency('liblz4', static: true, required:/" \
   meson.build
 
