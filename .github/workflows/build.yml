@@ -19,7 +19,7 @@ on:
       openconnect_version:
         description: 'Upstream OpenConnect version'
         required: false
-        default: '9.21'
+        default: 'latest'
 
 permissions:
   contents: read
@@ -46,7 +46,7 @@ jobs:
           platforms: all
       - name: Build static bundle
         env:
-          OPENCONNECT_VERSION: ${{ inputs.openconnect_version || '9.21' }}
+          OPENCONNECT_VERSION: ${{ inputs.openconnect_version || 'latest' }}
         run: |
           mkdir -p dist
           docker run --rm --platform '${{ matrix.platform }}' \

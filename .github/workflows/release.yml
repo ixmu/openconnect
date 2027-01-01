@@ -1,29 +1,81 @@
 name: release-static
 
 on:
-  push:
-    tags: ['v*']
+  # Check upstream weekly. If the matching GitHub Release already exists, the
+  # workflow exits after the resolve job without rebuilding it.
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag, for example v9.21.0'
-        required: true
-        type: string
       openconnect_version:
-        description: 'Upstream OpenConnect version, for example 9.21'
-        required: true
-        default: '9.21'
+        description: 'OpenConnect version, or latest to resolve it from upstream'
+        required: false
+        default: 'latest'
         type: string
+      force:
+        description: 'Rebuild and replace the release if it already exists'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
-env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-  OPENCONNECT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.openconnect_version || '9.21' }}
-
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Resolve upstream OpenConnect version
+        id: resolve
+        env:
+          REQUESTED_VERSION: ${{ inputs.openconnect_version || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$REQUESTED_VERSION" || "$REQUESTED_VERSION" == latest ]]; then
+            upstream_tag="$(curl --fail --silent --show-error --location --retry 3 \
+              --connect-timeout 15 --max-time 60 \
+              'https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/releases/permalink/latest' \
+              | jq -r '.tag_name // empty')"
+          else
+            upstream_tag="$REQUESTED_VERSION"
+          fi
+          [[ -n "$upstream_tag" ]] || { echo 'Unable to resolve the upstream OpenConnect release tag.' >&2; exit 1; }
+          [[ "$upstream_tag" == v* ]] || upstream_tag="v$upstream_tag"
+          version="${upstream_tag#v}"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$ ]] || {
+            echo "Unsupported OpenConnect version: $version" >&2
+            exit 1
+          }
+          {
+            echo "version=$version"
+            echo "release_tag=v$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved OpenConnect $version ($upstream_tag)."
+
+      - name: Check whether the GitHub Release already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          FORCE_RELEASE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE_RELEASE" == true ]]; then
+            echo 'should_release=true' >> "$GITHUB_OUTPUT"
+          elif gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; nothing to publish."
+            echo 'should_release=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'should_release=true' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: resolve
+    if: needs.resolve.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +95,8 @@ jobs:
         with:
           platforms: all
       - name: Build release asset
+        env:
+          OPENCONNECT_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           mkdir -p dist
           docker run --rm --platform '${{ matrix.platform }}' \
@@ -52,11 +106,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/openconnect-linux-${{ matrix.target }}.tar.xz
+          path: dist/openconnect-${{ needs.resolve.outputs.version }}-linux-${{ matrix.target }}.tar.xz
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -65,12 +120,14 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Generate checksums
-        run: (cd dist && sha256sum openconnect-linux-*.tar.xz > SHA256SUMS)
+        run: (cd dist && sha256sum openconnect-*.tar.xz > SHA256SUMS)
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
+          tag_name: ${{ needs.resolve.outputs.release_tag }}
+          name: OpenConnect ${{ needs.resolve.outputs.version }}
           generate_release_notes: true
+          make_latest: true
           files: |
-            dist/openconnect-linux-*.tar.xz
+            dist/openconnect-*.tar.xz
             dist/SHA256SUMS

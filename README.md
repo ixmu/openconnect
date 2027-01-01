@@ -19,7 +19,7 @@
 ├── packaging/build-static.sh      # Alpine/musl 静态构建脚本
 ├── packaging/                    # 打包相关文件
 ├── .github/workflows/build.yml   # main/PR 构建检查
-├── .github/workflows/release.yml # v* 标签构建并发布 Release
+├── .github/workflows/release.yml # 自动跟随上游版本构建并发布 Release
 ├── tests/syntax.sh              # CI shell 语法检查
 ├── VERSION
 └── LICENSE
@@ -45,23 +45,18 @@ git push -u origin main
 
 1. 创建 GitHub 仓库并推送本目录。
 2. 将 `openconnectctl` 中的默认仓库替换为真实仓库，或者部署后在配置文件中设置 `GITHUB_REPO`。
-3. 给仓库打标签，例如：
+3. 在 Actions 中手动运行 `release-static`，默认选择上游最新 OpenConnect 版本；也可以填写具体版本（例如 `9.21`）。工作流每周自动检查上游版本，发现新版本后自动创建对应 Release。
 
-   ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-
-4. `release-static` workflow 会为以下目标构建并发布资产：
+4. `release-static` workflow 会以 OpenConnect 版本作为 GitHub Release 和压缩包版本，例如上游 `v9.21` 会发布：
 
    ```text
-   openconnect-linux-x86_64-musl.tar.xz
-   openconnect-linux-aarch64-musl.tar.xz
-   openconnect-linux-armv7-musl.tar.xz
+   openconnect-9.21-linux-x86_64-musl.tar.xz
+   openconnect-9.21-linux-aarch64-musl.tar.xz
+   openconnect-9.21-linux-armv7-musl.tar.xz
    SHA256SUMS
    ```
 
-Release 标签是控制脚本下载的客户端版本号。工作流默认构建 OpenConnect `9.21`；在 `workflow_dispatch` 中可以指定上游版本。正式发布前建议在 Actions 日志中确认构建和静态链接检查通过。若上游发布新版本，应显式修改 workflow 默认值或手动触发构建，避免无审查地把上游变化带入生产环境。
+Release 标签和压缩包版本均跟随上游 OpenConnect 版本：上游 `v9.21` 对应 GitHub Release `v9.21` 和 `openconnect-9.21-...tar.xz`。控制脚本自身的版本仍由文件顶部的 `VERSION`（当前为 `0.2.0`）单独管理。工作流通过 GitLab 官方 Release API 解析最新版本；已经存在同名 Release 时会跳过重复构建，手动运行时勾选 `force` 可重新发布。
 
 静态构建为了在最小化 musl 主机上运行，关闭了 libproxy、Kerberos、PKCS#11、Smartcard、libpskc、stoken 等可选系统集成。VPN 的 TLS、XML、zlib 和常规 AnyConnect/GlobalProtect/Pulse/Forti 等协议支持由 OpenConnect 构建配置决定。浏览器认证、TPM、智能卡等场景可能仍需要额外动态依赖或外部认证流程。
 
@@ -103,7 +98,7 @@ sudo chmod 0755 /usr/local/sbin/openconnectctl
 ```bash
 sudo openconnectctl check-update
 sudo openconnectctl update
-sudo openconnectctl update --version v0.2.0
+sudo openconnectctl update --version v9.21
 sudo openconnectctl client-version
 sudo openconnectctl rollback v0.1.0
 ```

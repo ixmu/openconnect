@@ -321,6 +321,26 @@ for asset in data.get('assets',[]):
 PY
 }
 
+asset_name_from_json() {
+    local json=$1 target=$2 version=$3 preferred legacy
+    preferred="openconnect-${version}-linux-${target}.tar.xz"
+    legacy="openconnect-linux-${target}.tar.xz"
+    if command_exists jq; then
+        jq -r --arg preferred "$preferred" --arg legacy "$legacy"             '[.assets[] | select(.name == $preferred or .name == $legacy) | .name] | first // empty' <<< "$json"
+        return
+    fi
+    command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release 资产。'
+    JSON_PAYLOAD="$json" python3 - "$preferred" "$legacy" <<'PY'
+import json, os, sys
+preferred, legacy = sys.argv[1:]
+for name in (preferred, legacy):
+    for asset in json.loads(os.environ['JSON_PAYLOAD']).get('assets', []):
+        if asset.get('name') == name:
+            print(name)
+            raise SystemExit
+PY
+}
+
 platform_target() {
     case "$(uname -m)" in x86_64|amd64) printf 'x86_64-musl';; aarch64|arm64) printf 'aarch64-musl';; armv7l|armv7|armhf) printf 'armv7-musl';; *) die "不支持的 CPU 架构：$(uname -m)";; esac
 }
@@ -336,9 +356,10 @@ verify_asset() {
 }
 
 install_release_version() {
-    local version=$1 json=$2 target=$3 asset="openconnect-linux-${target}.tar.xz" sums_asset=SHA256SUMS
+    local version=$1 json=$2 target=$3 version_number=${1#v} asset sums_asset=SHA256SUMS
     local url sums_url tmp archive sums extract version_dir old_version was_running=no
-    safe_tag "$version"; url=$(asset_url_from_json "$json" "$asset"); [[ -n "$url" ]] || die "Release $version 没有资产：$asset"
+    safe_tag "$version"; asset=$(asset_name_from_json "$json" "$target" "$version_number"); [[ -n "$asset" ]] || die "Release $version 没有资产：openconnect-${version_number}-linux-${target}.tar.xz"
+    url=$(asset_url_from_json "$json" "$asset"); [[ -n "$url" ]] || die "Release $version 没有资产 URL：$asset"
     sums_url=$(asset_url_from_json "$json" "$sums_asset"); [[ -n "$sums_url" ]] || die "Release $version 没有资产：$sums_asset"
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN; archive="$tmp/$asset"; sums="$tmp/$sums_asset"
     log "下载 $asset（Release $version，目标 $target）..."; github_curl "$url" -o "$archive"; github_curl "$sums_url" -o "$sums"; verify_asset "$sums" "$asset" "$archive"
