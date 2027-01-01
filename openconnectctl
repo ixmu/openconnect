@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.10"
+VERSION="0.2.11"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -126,6 +126,7 @@ normalize_client_bundle() {
     local root=$1 client script
     client=$(client_bundle_file "$root" openconnect) || return 1
     script=$(client_bundle_file "$root" vpnc-script) || return 1
+    if is_control_vpnc_wrapper "$script"; then return 1; fi
     install -d -m 0755 "$root/bin"
     [[ "$client" == "$root/bin/openconnect" ]] || install -m 0755 "$client" "$root/bin/openconnect"
     [[ "$script" == "$root/bin/vpnc-script" ]] || install -m 0755 "$script" "$root/bin/vpnc-script"
@@ -160,6 +161,14 @@ is_control_vpnc_wrapper() {
     # Reject copies made by the older installer, which followed the wrapper
     # symlink and overwrote the bundle's vpnc-script with the wrapper itself.
     [[ -f "$resolved" ]] && grep -qF 'OPENCONNECTCTL_BASE_VPNSCRIPT' "$resolved" && grep -qF 'firewall apply --vpn-if' "$resolved"
+}
+
+client_bundle_is_valid() {
+    local root=$1 client script
+    client=$(client_bundle_file "$root" openconnect) || return 1
+    script=$(client_bundle_file "$root" vpnc-script) || return 1
+    [[ -x "$client" && -x "$script" ]] || return 1
+    ! is_control_vpnc_wrapper "$script"
 }
 
 find_vpnc_script() {
@@ -540,7 +549,7 @@ install_release_version() {
     extract="$tmp/extract"; install -d "$extract"; tar --no-same-owner --no-same-permissions -xJf "$archive" -C "$extract"
     normalize_client_bundle "$extract" || die 'Release 包中找不到可执行的 openconnect 和 vpnc-script（支持 bin/、sbin/、opt/openconnect/{bin,sbin}/ 等布局）。'
     version_dir="$CLIENT_ROOT/$version"; install -d "$CLIENT_ROOT"
-    if client_bundle_file "$version_dir" openconnect >/dev/null 2>&1 && client_bundle_file "$version_dir" vpnc-script >/dev/null 2>&1; then
+    if client_bundle_is_valid "$version_dir"; then
         rm -rf "$extract"
     else
         rm -rf "$version_dir.new"; mv "$extract" "$version_dir.new"

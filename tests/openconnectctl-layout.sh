@@ -19,6 +19,7 @@ normalize_client_bundle "$TMP/bundle"
 [[ -x "$TMP/bundle/bin/openconnect" ]]
 [[ -x "$TMP/bundle/bin/vpnc-script" ]]
 [[ "$(client_bundle_file "$TMP/bundle" openconnect)" == "$TMP/bundle/bin/openconnect" ]]
+client_bundle_is_valid "$TMP/bundle"
 CLIENT_LINK="$TMP/client-link"
 VPNSCRIPT_LINK="$TMP/vpnc-link"
 ln -s "$TMP/bundle/opt/openconnect/sbin/openconnect" "$CLIENT_LINK"
@@ -40,6 +41,21 @@ install_wrapper
 grep -qF 'echo original-base-script' "$bundle_script"
 [[ "$(find_base_vpnc_script)" == "$bundle_script" ]]
 is_control_vpnc_wrapper "$VPNSCRIPT_LINK"
+
+# A previous controller release could copy its wrapper over the bundled base
+# script. Reinstalling the same client release must treat that bundle as bad.
+cp "$VPNSCRIPT_LINK" "$bundle_script"
+if client_bundle_is_valid "$TMP/bundle"; then
+    echo 'wrapped bundle script was incorrectly accepted' >&2
+    exit 1
+fi
+if normalize_client_bundle "$TMP/bundle"; then
+    echo 'wrapped release script was incorrectly normalized' >&2
+    exit 1
+fi
+printf '#!/bin/sh\necho original-base-script\n' > "$bundle_script"
+chmod 0755 "$bundle_script"
+client_bundle_is_valid "$TMP/bundle"
 
 # Client upgrades only switch the client link; the stable wrapper stays put.
 CLIENT_ROOT="$TMP/clients"
