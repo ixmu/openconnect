@@ -246,7 +246,8 @@ sudo openconnectctl routes clear
 
 ## 故障排查和限制
 
-- `GITHUB_REPO` 必须是 `owner/repository`，且 Release 必须包含当前架构资产和 `SHA256SUMS`。
+- `GITHUB_REPO` 推荐写成 `owner/repository`；也兼容 `https://github.com/owner/repository`、SSH URL 和 `.git` 后缀。Release 必须包含当前架构资产和 `SHA256SUMS`。
+- 如果旧版本脚本出现 `jq: Cannot index array with string "assets"`，请先重新安装最新控制脚本，再执行 `sudo openconnectctl install-client`。新版本会校验 GitHub API 响应，并兼容误请求 `/releases` 时返回的 Release 数组，同时给出明确的 API 错误。
 - 认证成功但业务不可达时，检查企业 VPN 是否下发目标路由、DNS、MTU，以及企业侧是否有返回 LAN 的路由。NAT 只解决返回路径，不会自动解决 VPN ACL 或路由冲突。
 - 检查 `journalctl -u openconnectctl.service`、`ip -brief link show type tun`、`ip route`、`nft list ruleset`。
 - 不要把 WAN 接口误填成 LAN 接口；`LAN_CIDR` 必须覆盖实际客户端。
