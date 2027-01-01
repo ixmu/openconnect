@@ -38,11 +38,7 @@ sudo openconnectctl check
 sudo openconnectctl start
 ```
 
-公开仓库不需要 GitHub Token，配置中保持：
-
-```bash
-GITHUB_TOKEN_FILE=""
-```
+客户端 Release 通过公开 GitHub API 获取，不需要额外 Token。
 
 ## 模式选择
 

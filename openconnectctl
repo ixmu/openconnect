@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.4"
+VERSION="0.2.5"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -33,7 +33,6 @@ KILL_SWITCH="no"
 OPENCONNECT_EXTRA_ARGS=""
 VPNSCRIPT=""
 GITHUB_REPO="${OPENCONNECTCTL_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
-GITHUB_TOKEN_FILE=""
 RELEASE_CHANNEL="latest"
 
 log() { printf '[%s] %s\n' "$PROGRAM" "$*" >&2; }
@@ -75,7 +74,7 @@ load_config() {
     KILL_SWITCH=${KILL_SWITCH:-no}; OPENCONNECT_EXTRA_ARGS=${OPENCONNECT_EXTRA_ARGS:-}
     VPNSCRIPT=${VPNSCRIPT:-}; GITHUB_REPO=${GITHUB_REPO:-$DEFAULT_GITHUB_REPO}
     GITHUB_REPO=$(normalize_github_repo "$GITHUB_REPO") || die 'GITHUB_REPO 必须是 owner/repository，或 GitHub 仓库 URL。'
-    GITHUB_TOKEN_FILE=${GITHUB_TOKEN_FILE:-}; RELEASE_CHANNEL=${RELEASE_CHANNEL:-latest}
+    RELEASE_CHANNEL=${RELEASE_CHANNEL:-latest}
 }
 
 validate_config() {
@@ -205,7 +204,6 @@ OPENCONNECT_EXTRA_ARGS=""
 VPNSCRIPT=""
 # GitHub Release 资产来源；公开仓库默认使用 ixmu/openconnect。
 GITHUB_REPO="$DEFAULT_GITHUB_REPO"
-GITHUB_TOKEN_FILE=""
 RELEASE_CHANNEL="latest"
 CONFIG
     chmod 0600 "$CONFIG_FILE"; chown root:root "$CONFIG_FILE" 2>/dev/null || true
@@ -346,10 +344,6 @@ PY
 
 github_curl() {
     local url=$1; shift; local -a args=(--fail-with-body --silent --show-error --location --connect-timeout 15 --max-time 120 -H 'Accept: application/vnd.github+json' -H 'User-Agent: openconnectctl')
-    if [[ -n "$GITHUB_TOKEN_FILE" ]]; then
-        [[ -r "$GITHUB_TOKEN_FILE" ]] || die "无法读取 GitHub Token 文件：$GITHUB_TOKEN_FILE"
-        local token; token=$(<"$GITHUB_TOKEN_FILE"); [[ -n "$token" ]] || die 'GitHub Token 文件为空。'; args+=(-H "Authorization: Bearer $token")
-    fi
     curl "${args[@]}" "$@" "$url"
 }
 
