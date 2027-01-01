@@ -15,14 +15,19 @@ case "$(uname -m)" in
   *) echo "unsupported build architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-# The optional authentication/database integrations are deliberately disabled.
-# This keeps the bundle static and portable; plain-file authentication through
-# ocpasswd remains available. Alpine has no gnutls-static package, so build a
-# static GnuTLS into the temporary build prefix before compiling ocserv.
+# Keep the database/authentication integrations that need extra daemons out of
+# the portable bundle, but build the requested local features into every binary:
+# LZ4, seccomp, liboath, compression, and systemd socket activation. Alpine has
+# no gnutls-static package, so build a static GnuTLS into the temporary prefix.
+# Alpine also ships elogind headers but no static libsystemd; a small static
+# sd-daemon compatibility library is built below so socket activation remains
+# available without introducing a shared-library dependency.
 apk add --no-cache \
   alpine-sdk autoconf automake libtool meson ninja pkgconf ca-certificates \
   curl jq xz tar file gettext-dev nettle-dev nettle-static libev-dev \
-  zlib-dev zlib-static readline-dev readline-static ncurses-dev ncurses-static linux-headers
+  zlib-dev zlib-static readline-dev readline-static ncurses-dev ncurses-static \
+  lz4-dev lz4-static libseccomp-dev libseccomp-static oath-toolkit-dev \
+  oath-toolkit-liboath elogind-dev linux-headers
 
 if [ -z "$OCSERV_VERSION" ] || [ "$OCSERV_VERSION" = latest ]; then
   upstream_tag=$(curl --fail --silent --show-error --location --retry 3 \
@@ -78,9 +83,106 @@ build_static_gnutls() {
 }
 
 build_static_gnutls
+
+# Alpine v3.21 provides systemd-compatible sd-daemon headers through elogind,
+# but not a static libsystemd. ocserv only needs sd_listen_fds() and
+# sd_is_socket() for socket activation, so provide those two stable interfaces
+# in a tiny static archive. This preserves the systemd socket-activation ABI
+# while keeping the published ocserv binaries fully static.
+SYSTEMD_PREFIX="$WORK_DIR/systemd-prefix"
+build_static_systemd_compat() {
+  mkdir -p "$SYSTEMD_PREFIX/include/systemd" "$SYSTEMD_PREFIX/lib"
+  cp /usr/include/elogind/systemd/sd-daemon.h "$SYSTEMD_PREFIX/include/systemd/sd-daemon.h"
+  cp /usr/include/elogind/systemd/_sd-common.h "$SYSTEMD_PREFIX/include/systemd/_sd-common.h"
+  cat > "$WORK_DIR/sd-daemon-compat.c" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define SD_LISTEN_FDS_START 3
+
+static int parse_env_int(const char *name, int *value) {
+  const char *text = getenv(name);
+  char *end = NULL;
+  long parsed;
+  if (text == NULL || *text == '\0')
+    return -ENOENT;
+  errno = 0;
+  parsed = strtol(text, &end, 10);
+  if (errno != 0 || end == text || *end != '\0' || parsed < 0 || parsed > INT_MAX)
+    return -EINVAL;
+  *value = (int) parsed;
+  return 0;
+}
+
+int sd_listen_fds(int unset_environment) {
+  int pid, fds, current_pid, fd;
+  if (parse_env_int("LISTEN_PID", &pid) < 0 ||
+      parse_env_int("LISTEN_FDS", &fds) < 0)
+    return 0;
+  current_pid = (int) getpid();
+  if (pid != current_pid)
+    return 0;
+  if (fds > 0) {
+    for (fd = SD_LISTEN_FDS_START; fd < SD_LISTEN_FDS_START + fds; fd++) {
+      int flags = fcntl(fd, F_GETFD);
+      if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+        return -errno;
+    }
+  }
+  if (unset_environment) {
+    unsetenv("LISTEN_PID");
+    unsetenv("LISTEN_FDS");
+    unsetenv("LISTEN_FDNAMES");
+  }
+  return fds;
+}
+
+int sd_is_socket(int fd, int family, int type, int listening) {
+  struct stat st;
+  struct sockaddr_storage address;
+  socklen_t address_length = sizeof(address);
+  int actual_type = 0;
+  socklen_t type_length = sizeof(actual_type);
+  if (fstat(fd, &st) < 0)
+    return -errno;
+  if (!S_ISSOCK(st.st_mode))
+    return 0;
+  if (getsockname(fd, (struct sockaddr *) &address, &address_length) < 0)
+    return -errno;
+  if (family > 0 && address.ss_family != (sa_family_t) family)
+    return 0;
+  if (type > 0) {
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &actual_type, &type_length) < 0)
+      return -errno;
+    if (actual_type != type)
+      return 0;
+  }
+  if (listening >= 0) {
+    int accepting = 0;
+    socklen_t accepting_length = sizeof(accepting);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_length) < 0)
+      return -errno;
+    if (!!accepting != !!listening)
+      return 0;
+  }
+  return 1;
+}
+C
+  cc -std=c99 -Os -ffunction-sections -fdata-sections -I"$SYSTEMD_PREFIX/include" \
+    -c "$WORK_DIR/sd-daemon-compat.c" -o "$WORK_DIR/sd-daemon-compat.o"
+  ar rcs "$SYSTEMD_PREFIX/lib/libsystemd.a" "$WORK_DIR/sd-daemon-compat.o"
+}
+build_static_systemd_compat
 export PKG_CONFIG_PATH="$GNUTLS_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-export CPPFLAGS="-I$GNUTLS_PREFIX/include${CPPFLAGS:+ $CPPFLAGS}"
-export LDFLAGS="-L$GNUTLS_PREFIX/lib${LDFLAGS:+ $LDFLAGS}"
+export CPPFLAGS="-I$SYSTEMD_PREFIX/include -I$GNUTLS_PREFIX/include${CPPFLAGS:+ $CPPFLAGS}"
+export LDFLAGS="-L$SYSTEMD_PREFIX/lib -L$GNUTLS_PREFIX/lib${LDFLAGS:+ $LDFLAGS}"
 
 # The official release tarball contains generated files and bundled sources.
 # Fall back to the GitLab archive for tags that are not mirrored on infradead.
@@ -113,6 +215,10 @@ sed -i \
   -e "s/dependency('gnutls',  version:/dependency('gnutls',  static: true, version:/" \
   -e "s/dependency('nettle',  version:/dependency('nettle',  static: true, version:/" \
   -e "s/cc.find_library('ev', required: true)/cc.find_library('ev', required: true, static: true)/" \
+  -e "s/dependency('liboath', required:/dependency('liboath', static: true, required:/" \
+  -e "s/cc.find_library('seccomp',/cc.find_library('seccomp', static: true,/" \
+  -e "s/cc.find_library('systemd',/cc.find_library('systemd', static: true,/" \
+  -e "s/dependency('liblz4', required:/dependency('liblz4', static: true, required:/" \
   meson.build
 
 # Use bundled talloc/protobuf/llhttp sources when available and avoid optional
@@ -130,25 +236,25 @@ meson setup build \
   -Dpam=disabled \
   -Dradius=disabled \
   -Dgssapi=disabled \
-  -Dliboath=disabled \
+  -Dliboath=enabled \
   -Dlibnl=disabled \
   -Dmaxmind=disabled \
-  -Dlz4=disabled \
-  -Dseccomp=disabled \
-  -Dsystemd=disabled \
+  -Dlz4=enabled \
+  -Dseccomp=enabled \
+  -Dsystemd=enabled \
   -Doidc-auth=disabled \
   -Dutmp=disabled \
   -Dlibwrap=disabled \
   -Dsock-diag=disabled \
-  -Dcompression=disabled \
+  -Dcompression=enabled \
   -Dlocal-talloc=true \
   -Dlocal-protobuf=true \
   -Dlocal-llhttp=true \
   -Dfirewall-script=nftables \
   -Dassume-glibc=false \
   -Dc_args='-Os -ffunction-sections -fdata-sections' \
-  -Dc_link_args="-static -static-libgcc -Wl,--gc-sections -L${GNUTLS_PREFIX}/lib -lncurses" \
-  -Dcpp_link_args="-static -static-libgcc -Wl,--gc-sections -L${GNUTLS_PREFIX}/lib -lncurses"
+  -Dc_link_args="-static -static-libgcc -Wl,--gc-sections -L${SYSTEMD_PREFIX}/lib -L${GNUTLS_PREFIX}/lib -lncurses" \
+  -Dcpp_link_args="-static -static-libgcc -Wl,--gc-sections -L${SYSTEMD_PREFIX}/lib -L${GNUTLS_PREFIX}/lib -lncurses"
 meson compile -C build -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 DESTDIR="$WORK_DIR/pkg" meson install -C build --strip
 if [ -f "$WORK_DIR/pkg/opt/ocserv/libexec/ocserv-fw-nftables" ] && [ ! -e "$WORK_DIR/pkg/opt/ocserv/libexec/ocserv-fw" ]; then
@@ -190,7 +296,12 @@ cat > "$WORK_DIR/pkg/build-info.json" <<JSON
   "features": {
     "authentication": ["plain"],
     "firewall_script": "nftables",
-    "compression": false,
+    "compression": true,
+    "lz4": true,
+    "seccomp": true,
+    "liboath": true,
+    "systemd_socket_activation": true,
+    "systemd_implementation": "static sd-daemon compatibility library",
     "optional_integrations": false
   }
 }

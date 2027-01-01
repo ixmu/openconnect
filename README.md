@@ -78,7 +78,7 @@ git push -u origin main
 - `/opt/ocserv/libexec/ocserv-fw`；
 - `/etc/ocserv/ocserv.conf.example` 和构建信息。
 
-构建默认关闭 PAM、RADIUS、GSSAPI、OIDC、libnl、seccomp、systemd 等可选集成，只保留静态、便携的基本服务端和 plain-file 用户认证工具。安装 ocserv 仍需要你自行准备：
+构建启用 LZ4、LZS compression、seccomp worker isolation、liboath OTP 和 systemd socket activation；PAM、RADIUS、GSSAPI、OIDC、libnl 等需要额外运行时服务的集成仍关闭。由于 Alpine 没有静态 `libsystemd`，构建脚本会提供只实现 ocserv 所需 `sd-daemon` 接口的静态兼容库，因此包内程序仍然是 fully static；使用 systemd socket activation 时仍由 systemd 负责传递监听 FD。安装 ocserv 仍需要你自行准备：
 
 - `/dev/net/tun` 和 `CAP_NET_ADMIN`；
 - TLS 服务器证书、私钥、CA，以及编辑后的 `ocserv.conf`；
