@@ -315,7 +315,13 @@ release_json() {
     local repo=$1 version=${2:-latest} endpoint payload normalized api_type api_message
     repo=$(normalize_github_repo "$repo") || die 'GITHUB_REPO 必须是 owner/repository，或 GitHub 仓库 URL。'
     if [[ "$version" == latest ]]; then endpoint="$GITHUB_API/repos/$repo/releases/latest"; else endpoint="$GITHUB_API/repos/$repo/releases/tags/$version"; fi
-    payload=$(github_curl "$endpoint") || die "无法读取 GitHub Release：$repo（请求 $endpoint）。"
+    if ! payload=$(github_curl "$endpoint"); then
+        if command_exists jq; then
+            api_message=$(jq -r 'if type == "object" and (.message? | type == "string") then .message else empty end' <<< "$payload" 2>/dev/null || true)
+            [[ -n "$api_message" ]] && die "GitHub API 返回错误：$api_message"
+        fi
+        die "无法读取 GitHub Release：$repo（请求 $endpoint）。"
+    fi
 
     # Older openconnectctl versions queried /releases and received an array.
     # Normalize that response here as a compatibility measure instead of
