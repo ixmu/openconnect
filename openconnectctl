@@ -322,22 +322,34 @@ PY
 }
 
 asset_name_from_json() {
-    local json=$1 target=$2 version=$3 preferred legacy
+    local json=$1 target=$2 version=$3 preferred legacy pattern
     preferred="openconnect-${version}-linux-${target}.tar.xz"
     legacy="openconnect-linux-${target}.tar.xz"
+    # New releases combine the OpenConnect and ocserv versions in the Release
+    # tag, so the tag is not necessarily part of the client asset name. There
+    # is exactly one versioned OpenConnect asset per target; use it as a
+    # fallback while retaining compatibility with the old exact-name format.
+    pattern="^openconnect-[0-9][A-Za-z0-9.+~-]*-linux-${target}\\.tar\\.xz$"
     if command_exists jq; then
-        jq -r --arg preferred "$preferred" --arg legacy "$legacy"             '[.assets[] | select(.name == $preferred or .name == $legacy) | .name] | first // empty' <<< "$json"
+        jq -r --arg preferred "$preferred" --arg legacy "$legacy" --arg pattern "$pattern" \
+            '[.assets[] | select(.name == $preferred or .name == $legacy) | .name] | first //
+             ([.assets[] | select(.name | test($pattern)) | .name] | first) // empty' <<< "$json"
         return
     fi
     command_exists python3 || die '需要 jq 或 python3 解析 GitHub Release 资产。'
-    JSON_PAYLOAD="$json" python3 - "$preferred" "$legacy" <<'PY'
-import json, os, sys
-preferred, legacy = sys.argv[1:]
+    JSON_PAYLOAD="$json" python3 - "$preferred" "$legacy" "$target" <<'PY'
+import json, os, re, sys
+preferred, legacy, target = sys.argv[1:]
+assets = [a.get('name', '') for a in json.loads(os.environ['JSON_PAYLOAD']).get('assets', [])]
 for name in (preferred, legacy):
-    for asset in json.loads(os.environ['JSON_PAYLOAD']).get('assets', []):
-        if asset.get('name') == name:
-            print(name)
-            raise SystemExit
+    if name in assets:
+        print(name)
+        raise SystemExit
+pattern = re.compile(r'^openconnect-[0-9][A-Za-z0-9.+~-]*-linux-' + re.escape(target) + r'\.tar\.xz$')
+for name in assets:
+    if pattern.fullmatch(name):
+        print(name)
+        raise SystemExit
 PY
 }
 

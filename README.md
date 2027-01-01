@@ -2,7 +2,7 @@
 
 `openconnectctl` 是一个 Linux OpenConnect 控制脚本和可发布的 GitHub 仓库模板：
 
-- GitHub Actions 在 Alpine/musl 环境中构建静态 OpenConnect 客户端；
+- GitHub Actions 在 Alpine/musl 环境中构建静态 OpenConnect 客户端和 ocserv 服务端；
 - GitHub Release 长期保存 `x86_64`、`aarch64` 和 `armv7` 构建成果；
 - 控制脚本从 Release API 拉取对应架构的客户端，校验 `SHA256SUMS` 后原子安装；
 - 支持检测更新、升级、保留历史版本和回滚；
@@ -16,7 +16,8 @@
 ```text
 .
 ├── openconnectctl                 # Linux 控制脚本
-├── packaging/build-static.sh      # Alpine/musl 静态构建脚本
+├── packaging/build-static.sh      # Alpine/musl 静态构建 OpenConnect
+├── packaging/build-ocserv-static.sh # Alpine/musl 静态构建 ocserv
 ├── packaging/                    # 打包相关文件
 ├── .github/workflows/build.yml   # main/PR 构建检查
 ├── .github/workflows/release.yml # 自动跟随上游版本构建并发布 Release
@@ -41,24 +42,63 @@ git push -u origin main
 
 然后把部署命令中的 `OWNER/REPO` 换成真实仓库。不要提交 VPN 密码、GitHub Token 或企业内部地址。
 
-## 通过 GitHub Actions 发布客户端
+## 通过 GitHub Actions 发布客户端和服务端
 
 1. 创建 GitHub 仓库并推送本目录。
 2. 控制脚本默认使用 `ixmu/openconnect`；如果你 fork 了仓库，部署后在配置文件中设置自己的 `GITHUB_REPO`。
-3. 在 Actions 中手动运行 `release-static`，默认选择上游最新 OpenConnect 版本；也可以填写具体版本（例如 `9.21`）。工作流每周自动检查上游版本，发现新版本后自动创建对应 Release。
+3. 在 Actions 中手动运行 `release-static`。不填写版本时，工作流通过 GitLab 官方 Release API 获取 OpenConnect 和 ocserv 的最新版本；工作流每周自动检查一次。
+4. 每个 Release 同时包含两个上游项目的静态包。Release 标签明确记录两个版本，例如：
 
-4. `release-static` workflow 会以 OpenConnect 版本作为 GitHub Release 和压缩包版本，例如上游 `v9.21` 会发布：
+   ```text
+   openconnect-9.21-ocserv-1.6.1
+   ```
+
+   对应资产：
 
    ```text
    openconnect-9.21-linux-x86_64-musl.tar.xz
    openconnect-9.21-linux-aarch64-musl.tar.xz
    openconnect-9.21-linux-armv7-musl.tar.xz
+   ocserv-1.6.1-linux-x86_64-musl.tar.xz
+   ocserv-1.6.1-linux-aarch64-musl.tar.xz
+   ocserv-1.6.1-linux-armv7-musl.tar.xz
    SHA256SUMS
    ```
 
-Release 标签和压缩包版本均跟随上游 OpenConnect 版本：上游 `v9.21` 对应 GitHub Release `v9.21` 和 `openconnect-9.21-...tar.xz`。控制脚本自身的版本仍由文件顶部的 `VERSION`（当前为 `0.2.0`）单独管理。工作流通过 GitLab 官方 Release API 解析最新版本；已经存在同名 Release 时会跳过重复构建，手动运行时勾选 `force` 可重新发布。
+   这样当 OpenConnect 或 ocserv 任一项目更新时，都能生成唯一的组合 Release，不会因为另一个项目版本没有变化而跳过发布。控制脚本会从组合 Release 中自动选择正确架构的 OpenConnect 资产，并继续支持旧的单项目 Release。
 
-静态构建为了在最小化 musl 主机上运行，关闭了 libproxy、Kerberos、PKCS#11、Smartcard、libpskc、stoken 等可选系统集成。VPN 的 TLS、XML、zlib 和常规 AnyConnect/GlobalProtect/Pulse/Forti 等协议支持由 OpenConnect 构建配置决定。浏览器认证、TPM、智能卡等场景可能仍需要额外动态依赖或外部认证流程。
+5. `force` 选项可以重新构建并替换同名 Release。压缩包版本仍分别跟随各自上游版本；控制脚本自身的版本由文件顶部的 `VERSION`（当前为 `0.2.0`）单独管理。
+
+### ocserv 服务端包
+
+`ocserv` 是 OpenConnect 协议的 Linux 服务端，与客户端包分开打包但在同一 Release 发布。服务端包包含：
+
+- `/opt/ocserv/sbin/ocserv` 和 `ocserv-worker`；
+- `/opt/ocserv/bin/occtl`、`ocpasswd`；
+- `/opt/ocserv/libexec/ocserv-fw`；
+- `/etc/ocserv/ocserv.conf.example` 和构建信息。
+
+构建默认关闭 PAM、RADIUS、GSSAPI、OIDC、libnl、seccomp、systemd 等可选集成，只保留静态、便携的基本服务端和 plain-file 用户认证工具。安装 ocserv 仍需要你自行准备：
+
+- `/dev/net/tun` 和 `CAP_NET_ADMIN`；
+- TLS 服务器证书、私钥、CA，以及编辑后的 `ocserv.conf`；
+- 防火墙、转发和 NAT 规则；
+- systemd 服务或其他进程监管方式；
+- 如果使用 LDAP/PAM/RADIUS/MFA 等认证，需要自行安装并配置相应运行时依赖。
+
+示例安装和启动流程（请先审阅配置和证书路径）：
+
+```bash
+sudo mkdir -p /opt/ocserv /etc/ocserv
+sudo tar -xJf ocserv-1.6.1-linux-x86_64-musl.tar.xz -C /
+sudo cp /etc/ocserv/ocserv.conf.example /etc/ocserv/ocserv.conf
+sudoedit /etc/ocserv/ocserv.conf
+sudo /opt/ocserv/bin/ocpasswd -c /etc/ocserv/ocpasswd vpn-user
+sudo /opt/ocserv/sbin/ocserv -c /etc/ocserv/ocserv.conf -f
+```
+
+上面的 `1.6.1` 和架构只是示例，实际应替换为 Release 中的版本和目标架构。静态编译只消除 ocserv 编译程序对共享库的依赖，不会替代内核 TUN、证书、网络和认证环境。
+
 
 ## 在 Linux 网关安装
 

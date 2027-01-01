@@ -1,14 +1,19 @@
 name: release-static
 
 on:
-  # Check upstream weekly. If the matching GitHub Release already exists, the
-  # workflow exits after the resolve job without rebuilding it.
+  # Check both upstream projects weekly. If the matching combined GitHub
+  # Release already exists, the workflow exits after the resolve job.
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
     inputs:
       openconnect_version:
         description: 'OpenConnect version, or latest to resolve it from upstream'
+        required: false
+        default: 'latest'
+        type: string
+      ocserv_version:
+        description: 'ocserv version, or latest to resolve it from upstream'
         required: false
         default: 'latest'
         type: string
@@ -25,36 +30,57 @@ jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
+      openconnect_version: ${{ steps.resolve.outputs.openconnect_version }}
+      ocserv_version: ${{ steps.resolve.outputs.ocserv_version }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       should_release: ${{ steps.check.outputs.should_release }}
     steps:
-      - name: Resolve upstream OpenConnect version
+      - name: Resolve upstream versions
         id: resolve
         env:
-          REQUESTED_VERSION: ${{ inputs.openconnect_version || 'latest' }}
+          REQUESTED_OPENCONNECT: ${{ inputs.openconnect_version || 'latest' }}
+          REQUESTED_OCSERV: ${{ inputs.ocserv_version || 'latest' }}
         run: |
           set -euo pipefail
-          if [[ -z "$REQUESTED_VERSION" || "$REQUESTED_VERSION" == latest ]]; then
-            upstream_tag="$(curl --fail --silent --show-error --location --retry 3 \
+          if [[ -z "$REQUESTED_OPENCONNECT" || "$REQUESTED_OPENCONNECT" == latest ]]; then
+            openconnect_tag="$(curl --fail --silent --show-error --location --retry 3 \
               --connect-timeout 15 --max-time 60 \
               'https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/releases/permalink/latest' \
               | jq -r '.tag_name // empty')"
           else
-            upstream_tag="$REQUESTED_VERSION"
+            openconnect_tag="$REQUESTED_OPENCONNECT"
           fi
-          [[ -n "$upstream_tag" ]] || { echo 'Unable to resolve the upstream OpenConnect release tag.' >&2; exit 1; }
-          [[ "$upstream_tag" == v* ]] || upstream_tag="v$upstream_tag"
-          version="${upstream_tag#v}"
-          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$ ]] || {
-            echo "Unsupported OpenConnect version: $version" >&2
+          [[ -n "$openconnect_tag" ]] || { echo 'Unable to resolve the upstream OpenConnect release tag.' >&2; exit 1; }
+          openconnect_tag="${openconnect_tag#v}"
+          openconnect_version="$openconnect_tag"
+          [[ "$openconnect_version" =~ ^[0-9]+(\.[0-9]+)+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$ ]] || {
+            echo "Unsupported OpenConnect version: $openconnect_version" >&2
             exit 1
           }
+
+          if [[ -z "$REQUESTED_OCSERV" || "$REQUESTED_OCSERV" == latest ]]; then
+            ocserv_tag="$(curl --fail --silent --show-error --location --retry 3 \
+              --connect-timeout 15 --max-time 60 \
+              'https://gitlab.com/api/v4/projects/openconnect%2Focserv/releases/permalink/latest' \
+              | jq -r '.tag_name // empty')"
+          else
+            ocserv_tag="$REQUESTED_OCSERV"
+          fi
+          [[ -n "$ocserv_tag" ]] || { echo 'Unable to resolve the upstream ocserv release tag.' >&2; exit 1; }
+          ocserv_tag="${ocserv_tag#v}"
+          ocserv_version="$ocserv_tag"
+          [[ "$ocserv_version" =~ ^[0-9]+(\.[0-9]+)+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$ ]] || {
+            echo "Unsupported ocserv version: $ocserv_version" >&2
+            exit 1
+          }
+
+          release_tag="openconnect-${openconnect_version}-ocserv-${ocserv_version}"
           {
-            echo "version=$version"
-            echo "release_tag=v$version"
+            echo "openconnect_version=$openconnect_version"
+            echo "ocserv_version=$ocserv_version"
+            echo "release_tag=$release_tag"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved OpenConnect $version ($upstream_tag)."
+          echo "Resolved OpenConnect $openconnect_version and ocserv $ocserv_version."
 
       - name: Check whether the GitHub Release already exists
         id: check
@@ -94,19 +120,25 @@ jobs:
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: all
-      - name: Build release asset
+      - name: Build release assets
         env:
-          OPENCONNECT_VERSION: ${{ needs.resolve.outputs.version }}
+          OPENCONNECT_VERSION: ${{ needs.resolve.outputs.openconnect_version }}
+          OCSERV_VERSION: ${{ needs.resolve.outputs.ocserv_version }}
         run: |
           mkdir -p dist
           docker run --rm --platform '${{ matrix.platform }}' \
             -e OPENCONNECT_VERSION="$OPENCONNECT_VERSION" \
+            -e OCSERV_VERSION="$OCSERV_VERSION" \
             -v "$PWD:/workspace" -w /workspace alpine:3.21 \
-            sh -c 'OUT_DIR=/workspace/dist /workspace/packaging/build-static.sh'
+            sh -c '\
+              OUT_DIR=/workspace/dist /workspace/packaging/build-static.sh && \
+              OUT_DIR=/workspace/dist /workspace/packaging/build-ocserv-static.sh'
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/openconnect-${{ needs.resolve.outputs.version }}-linux-${{ matrix.target }}.tar.xz
+          path: |
+            dist/openconnect-${{ needs.resolve.outputs.openconnect_version }}-linux-${{ matrix.target }}.tar.xz
+            dist/ocserv-${{ needs.resolve.outputs.ocserv_version }}-linux-${{ matrix.target }}.tar.xz
           if-no-files-found: error
 
   publish:
@@ -120,14 +152,14 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Generate checksums
-        run: (cd dist && sha256sum openconnect-*.tar.xz > SHA256SUMS)
+        run: (cd dist && sha256sum -- *.tar.xz > SHA256SUMS)
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve.outputs.release_tag }}
-          name: OpenConnect ${{ needs.resolve.outputs.version }}
+          name: OpenConnect ${{ needs.resolve.outputs.openconnect_version }} / ocserv ${{ needs.resolve.outputs.ocserv_version }}
           generate_release_notes: true
           make_latest: true
           files: |
-            dist/openconnect-*.tar.xz
+            dist/*.tar.xz
             dist/SHA256SUMS

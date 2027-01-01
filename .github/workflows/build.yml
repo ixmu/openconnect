@@ -20,6 +20,10 @@ on:
         description: 'Upstream OpenConnect version'
         required: false
         default: 'latest'
+      ocserv_version:
+        description: 'Upstream ocserv version'
+        required: false
+        default: 'latest'
 
 permissions:
   contents: read
@@ -44,17 +48,21 @@ jobs:
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: all
-      - name: Build static bundle
+      - name: Build static bundles
         env:
           OPENCONNECT_VERSION: ${{ inputs.openconnect_version || 'latest' }}
+          OCSERV_VERSION: ${{ inputs.ocserv_version || 'latest' }}
         run: |
           mkdir -p dist
           docker run --rm --platform '${{ matrix.platform }}' \
             -e OPENCONNECT_VERSION="$OPENCONNECT_VERSION" \
+            -e OCSERV_VERSION="$OCSERV_VERSION" \
             -v "$PWD:/workspace" -w /workspace alpine:3.21 \
-            sh -c 'OUT_DIR=/workspace/dist /workspace/packaging/build-static.sh'
+            sh -c '\
+              OUT_DIR=/workspace/dist /workspace/packaging/build-static.sh && \
+              OUT_DIR=/workspace/dist /workspace/packaging/build-ocserv-static.sh'
       - uses: actions/upload-artifact@v4
         with:
-          name: openconnect-${{ matrix.target }}
+          name: bundles-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
