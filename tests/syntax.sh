@@ -6,4 +6,7 @@ sh -n "$ROOT/packaging/build-static.sh"
 sh -n "$ROOT/packaging/build-ocserv-static.sh"
 "$ROOT/tests/openconnectctl-layout.sh"
 grep -q '^ExecStart=/usr/local/sbin/openconnectctl connect$' "$ROOT/packaging/openconnectctl.service"
+grep -q '^MODE="bypass"$' "$ROOT/openconnectctl"
+grep -q 'MODE=${MODE:-bypass}' "$ROOT/openconnectctl"
+grep -q 'local mode=bypass ' "$ROOT/openconnectctl"
 printf 'syntax checks passed\n'

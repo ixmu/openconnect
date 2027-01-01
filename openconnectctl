@@ -18,7 +18,7 @@ CLIENT_ROOT="/opt/openconnectctl/clients"
 GITHUB_API="https://api.github.com"
 DEFAULT_GITHUB_REPO="ixmu/openconnect"
 
-MODE="gateway"
+MODE="bypass"
 VPN_SERVER=""
 VPN_USER=""
 VPN_PASSWORD_FILE=""
@@ -68,7 +68,7 @@ load_config() {
     fi
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
-    MODE=${MODE:-gateway}; VPN_SERVER=${VPN_SERVER:-}; VPN_USER=${VPN_USER:-}
+    MODE=${MODE:-bypass}; VPN_SERVER=${VPN_SERVER:-}; VPN_USER=${VPN_USER:-}
     VPN_PASSWORD_FILE=${VPN_PASSWORD_FILE:-}; VPN_PROTOCOL=${VPN_PROTOCOL:-}
     VPN_INTERFACE=${VPN_INTERFACE:-tun0}; LAN_IF=${LAN_IF:-}; LAN_CIDR=${LAN_CIDR:-}
     WAN_IF=${WAN_IF:-}; VPN_TARGETS=${VPN_TARGETS:-}; FIREWALL_BACKEND=${FIREWALL_BACKEND:-auto}
@@ -189,7 +189,7 @@ write_default_config() {
     install -d -m 0755 "$(dirname "$CONFIG_FILE")"; umask 077
     cat > "$CONFIG_FILE" <<CONFIG
 # openconnectctl 配置文件（shell 格式），权限应为 root:root、0600。
-MODE="gateway"
+MODE="bypass"
 VPN_SERVER="vpn.example.com"
 VPN_USER="vpn-user"
 VPN_PASSWORD_FILE="/etc/openconnectctl.password"
@@ -223,7 +223,7 @@ set_config_value() {
 }
 cmd_init() {
     need_root
-    local mode=gateway server='' user='' lan_if='' lan_cidr='' wan_if='' targets='' repo='' force=no
+    local mode=bypass server='' user='' lan_if='' lan_cidr='' wan_if='' targets='' repo='' force=no
     while (($#)); do
         case "$1" in
             --mode) mode=${2:?--mode 需要值}; shift 2;; --server) server=${2:?--server 需要值}; shift 2;;
