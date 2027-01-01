@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.6"
+VERSION="0.2.7"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -626,7 +626,12 @@ $( [[ "$KILL_SWITCH" == yes ]] && printf '   iifname "%s" oifname "%s" ip saddr 
    iifname "$vpn_if" oifname "$LAN_IF" ip daddr $LAN_CIDR accept
   }
  }
- table ip openconnectctl_nat { chain postrouting { type nat hook postrouting priority srcnat; policy accept; oifname "$vpn_if" ip saddr $LAN_CIDR masquerade } }
+ table ip openconnectctl_nat {
+  chain postrouting {
+   type nat hook postrouting priority srcnat; policy accept;
+   oifname "$vpn_if" ip saddr $LAN_CIDR masquerade
+  }
+ }
 NFT
     if ! nft -c -f "$tmp"; then
         rm -f "$tmp"
