@@ -116,7 +116,7 @@ sudo openconnectctl rollback RELEASE_TAG
 
 ## GitHub Actions 和 Release
 
-`build-static` 在三种架构上执行 Shell 检查和静态构建。`release-static` 每周检查上游版本，也可以在 Actions 页面手动运行；支持指定 OpenConnect 版本、ocserv 版本和 `force` 覆盖同名 Release。
+`build-static` 每周在三种架构上执行 Shell 检查和静态构建，也可以在 Actions 页面手动运行；不再由 push 或 pull request 自动触发。`release-static` 每周检查上游版本，也可以在 Actions 页面手动运行；支持指定 OpenConnect 版本、ocserv 版本和 `force` 覆盖同名 Release。
 
 Release 标签格式：
 
