@@ -19,4 +19,9 @@ normalize_client_bundle "$TMP/bundle"
 [[ -x "$TMP/bundle/bin/openconnect" ]]
 [[ -x "$TMP/bundle/bin/vpnc-script" ]]
 [[ "$(client_bundle_file "$TMP/bundle" openconnect)" == "$TMP/bundle/bin/openconnect" ]]
+CLIENT_LINK="$TMP/client-link"
+VPNSCRIPT_LINK="$TMP/vpnc-link"
+ln -s "$TMP/bundle/opt/openconnect/sbin/openconnect" "$CLIENT_LINK"
+ln -s "$TMP/bundle/opt/openconnect/sbin/vpnc-script" "$VPNSCRIPT_LINK"
+[[ "$(find_base_vpnc_script)" == "$TMP/bundle/opt/openconnect/sbin/vpnc-script" ]]
 printf 'openconnectctl layout checks passed\n'

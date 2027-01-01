@@ -136,6 +136,13 @@ normalize_client_bundle() {
 find_base_vpnc_script() {
     local candidate resolved
     if [[ -n "$VPNSCRIPT" && "$VPNSCRIPT" != "$VPNSCRIPT_LINK" && -x "$VPNSCRIPT" ]]; then printf '%s\n' "$VPNSCRIPT"; return 0; fi
+    # The controller link is itself a symlink to the bundle script. Use it
+    # first because OpenConnect may live in sbin while vpnc-script lives in
+    # bin in a prefix-preserving installation.
+    if [[ -L "$VPNSCRIPT_LINK" ]]; then
+        resolved=$(readlink -f "$VPNSCRIPT_LINK")
+        [[ -x "$resolved" ]] && { printf '%s\n' "$resolved"; return 0; }
+    fi
     if [[ -x "$CLIENT_LINK" ]]; then
         resolved=$(readlink -f "$CLIENT_LINK")
         candidate="$(dirname "$resolved")/vpnc-script"
