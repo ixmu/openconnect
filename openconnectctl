@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.3"
+VERSION="0.2.4"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -203,7 +203,7 @@ FIREWALL_BACKEND="auto"
 KILL_SWITCH="no"
 OPENCONNECT_EXTRA_ARGS=""
 VPNSCRIPT=""
-# GitHub Release 资产来源。修改为实际仓库 owner/name。
+# GitHub Release 资产来源；公开仓库默认使用 ixmu/openconnect。
 GITHUB_REPO="$DEFAULT_GITHUB_REPO"
 GITHUB_TOKEN_FILE=""
 RELEASE_CHANNEL="latest"
@@ -586,7 +586,7 @@ cmd_rollback() {
 cmd_install() {
     need_root; install_system_dependencies; install_self; install_wrapper; install_service; configure_sysctl
     [[ -e "$CONFIG_FILE" ]] || write_default_config no
-    log "系统依赖和控制脚本安装完成。请编辑 $CONFIG_FILE，设置 GITHUB_REPO，然后执行 '$PROGRAM install-client'。"
+    log "系统依赖和控制脚本安装完成。请检查 $CONFIG_FILE，然后执行 '$PROGRAM install-client'。"
 }
 
 nft_delete_tables() { nft delete table inet openconnectctl 2>/dev/null || true; nft delete table ip openconnectctl_nat 2>/dev/null || true; }
