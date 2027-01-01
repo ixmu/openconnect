@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PROGRAM=${0##*/}
-VERSION="0.2.2"
+VERSION="0.2.3"
 INSTALL_PATH="/usr/local/sbin/openconnectctl"
 LIBEXEC_DIR="/usr/local/libexec"
 CLIENT_LINK="$LIBEXEC_DIR/openconnectctl-client"
@@ -535,7 +535,13 @@ prune_clients() {
 }
 
 cmd_install_client() {
-    need_root; load_config; validate_config; command_exists curl || die '找不到 curl。'; command_exists tar || die '找不到 tar。'
+    need_root; load_config; validate_config
+    command_exists curl || die '找不到 curl；请先执行 openconnectctl install，或手动安装 curl。'
+    command_exists tar || die '找不到 tar；请先执行 openconnectctl install，或手动安装 tar。'
+    # tar delegates .tar.xz decompression to the external xz program. Checking
+    # tar alone produces the opaque "tar (child): xz: Cannot exec" failure.
+    command_exists xz || die '找不到 xz；请先执行 openconnectctl install，或手动安装 xz-utils（Debian/Ubuntu）、xz（RHEL/Fedora/Alpine）。'
+    command_exists sha256sum || die '找不到 sha256sum；请先安装 coreutils。'
     local requested=${1:-$RELEASE_CHANNEL} json version target
     json=$(release_json "$GITHUB_REPO" "$requested"); version=$(json_release_field "$json" '.tag_name'); [[ -n "$version" ]] || die 'GitHub Release 没有 tag_name。'; safe_tag "$version"; target=$(platform_target)
     install_release_version "$version" "$json" "$target"
