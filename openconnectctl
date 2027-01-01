@@ -16,7 +16,7 @@ PASSWORD_FILE_DEFAULT="/etc/openconnectctl.password"
 STATE_DIR="/var/lib/openconnectctl"
 CLIENT_ROOT="/opt/openconnectctl/clients"
 GITHUB_API="https://api.github.com"
-DEFAULT_GITHUB_REPO="OWNER/REPO"
+DEFAULT_GITHUB_REPO="ixmu/openconnect"
 
 MODE="gateway"
 VPN_SERVER=""

@@ -44,7 +44,7 @@ git push -u origin main
 ## 通过 GitHub Actions 发布客户端
 
 1. 创建 GitHub 仓库并推送本目录。
-2. 将 `openconnectctl` 中的默认仓库替换为真实仓库，或者部署后在配置文件中设置 `GITHUB_REPO`。
+2. 控制脚本默认使用 `ixmu/openconnect`；如果你 fork 了仓库，部署后在配置文件中设置自己的 `GITHUB_REPO`。
 3. 在 Actions 中手动运行 `release-static`，默认选择上游最新 OpenConnect 版本；也可以填写具体版本（例如 `9.21`）。工作流每周自动检查上游版本，发现新版本后自动创建对应 Release。
 
 4. `release-static` workflow 会以 OpenConnect 版本作为 GitHub Release 和压缩包版本，例如上游 `v9.21` 会发布：
@@ -62,7 +62,7 @@ Release 标签和压缩包版本均跟随上游 OpenConnect 版本：上游 `v9.
 
 ## 在 Linux 网关安装
 
-将 `OWNER/REPO` 改成实际 GitHub 仓库：
+默认仓库为 `ixmu/openconnect`；如果使用自己的 fork，请把下面命令中的仓库地址改成对应的 `OWNER/REPO`：
 
 ```bash
 sudo install -D -m 0755 openconnectctl /usr/local/sbin/openconnectctl
