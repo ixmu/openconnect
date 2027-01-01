@@ -67,7 +67,7 @@ git push -u origin main
 
    这样当 OpenConnect 或 ocserv 任一项目更新时，都能生成唯一的组合 Release，不会因为另一个项目版本没有变化而跳过发布。控制脚本会从组合 Release 中自动选择正确架构的 OpenConnect 资产，并继续支持旧的单项目 Release。
 
-5. `force` 选项可以重新构建并替换同名 Release。压缩包版本仍分别跟随各自上游版本；控制脚本自身的版本由文件顶部的 `VERSION`（当前为 `0.2.0`）单独管理。
+5. `force` 选项可以重新构建并替换同名 Release。压缩包版本仍分别跟随各自上游版本；控制脚本自身的版本由脚本顶部的 `VERSION` 管理（当前为 `0.2.3`；仓库根目录的 `VERSION` 与其保持一致）。
 
 ### ocserv 服务端包
 
@@ -130,6 +130,46 @@ sudo curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/openconnectctl
   -o /usr/local/sbin/openconnectctl
 sudo chmod 0755 /usr/local/sbin/openconnectctl
 ```
+
+### 从旧版本升级控制脚本（重要）
+
+GitHub 上的文件更新不会自动替换已经安装在机器上的
+`/usr/local/sbin/openconnectctl`。如果机器曾经运行过旧版
+`set-password`，请先更新实际执行文件，再重新设置密码：
+
+```bash
+sudo curl -fsSL \
+  https://raw.githubusercontent.com/ixmu/openconnect/main/openconnectctl \
+  -o /usr/local/sbin/openconnectctl
+sudo chmod 0755 /usr/local/sbin/openconnectctl
+openconnectctl --version
+grep -n -A8 'ensure_password_parent' /usr/local/sbin/openconnectctl
+```
+
+旧版 `set-password` 对已存在的密码父目录执行了
+`install -d -m 0700`。当默认密码路径为
+`/etc/openconnectctl.password` 时，这可能把 `/etc` 错误改成 `0700`，
+从而阻止 `_apt`、cloud-init 等非 root 用户访问 `/etc/apt`。当前版本只在
+父目录不存在时创建目录，不会修改已有目录的权限；密码文件仍会保存为
+`root:root`、`0600`。
+
+如果 `/etc` 已经被旧版本改成了 `0700`，先恢复目录权限：
+
+```bash
+sudo chmod 0755 /etc
+sudo chmod 0755 /etc/apt /etc/apt/mirrors 2>/dev/null || true
+```
+
+然后检查实际状态：
+
+```bash
+sudo stat -c '%A %a %U:%G %n' \
+  /etc /etc/apt /etc/apt/mirrors /etc/openconnectctl.password
+```
+
+预期 `/etc`、`/etc/apt` 和 `/etc/apt/mirrors` 至少可被其他用户遍历（通常为
+`0755`），密码文件为 `0600`。若目录权限或 APT 配置仍异常，请先修复系统权限，
+再运行 `openconnectctl install`；该命令会调用 `apt-get update`。
 
 脚本需要 root 权限。系统仍需提供 `/dev/net/tun`、`iproute2`、CA 证书、systemd 和 nftables 或 iptables；“OpenConnect 静态编译”不等于整个 Linux 网络环境都静态化。
 
